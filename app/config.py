@@ -1,0 +1,154 @@
+from pathlib import Path
+
+
+# ---------------------------------------------------------------------------
+# Paths & Storage
+# ---------------------------------------------------------------------------
+
+# Root directory of the Big-one repository.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+# SQLite database holding document metadata (doc_info), BM25 tables, and sync checkpoint.
+SEARCH_DB_PATH = PROJECT_ROOT / "search.db"
+
+# Embedded LanceDB directory holding chunk vector embeddings.
+LANCEDB_DIR = PROJECT_ROOT / "cache" / "lancedb"
+
+# LanceDB table name for chunk vectors.
+LANCEDB_TABLE_NAME = "file_vectors"
+
+# Stop-word list used by BM25 tokenization/preprocessing.
+STOP_WORDS_PATH = PROJECT_ROOT / "app" / "lib" / "stop_words.txt"
+
+
+# ---------------------------------------------------------------------------
+# Filesystem Traversal & Extraction Scope
+# ---------------------------------------------------------------------------
+
+# Default root folder scanned on a full index build.
+INDEX_ROOT_DIR = Path.home()
+
+# File extensions supported by app/Extractor/extraction.py.
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md"}
+
+# Directory names skipped during os.walk (matched case-insensitively).
+EXCLUDED_DIR_NAMES = {
+    "AppData",
+    "venv",
+    "__pycache__",
+    "node_modules",
+    "cache",
+    "CacheStorage",
+}
+EXCLUDED_DIRS = {name.casefold() for name in EXCLUDED_DIR_NAMES}
+
+
+# ---------------------------------------------------------------------------
+# Chunking & Indexing Batch Sizes
+# ---------------------------------------------------------------------------
+
+# Number of sentences grouped into each indexed chunk.
+CHUNK_SIZE = 4
+
+# Number of trailing sentences repeated in the next chunk to preserve context across boundaries.
+CHUNK_OVERLAP = 1
+
+# Number of chunks embedded and flushed to LanceDB + SQLite together during full builds.
+# Measured sweet spot on local hardware: 256-512 balances fast writes, tiny manifests,
+# bounded RAM, and good crash-recovery granularity.
+PIPELINE_BATCH = 512
+
+# Maximum number of chunk IDs placed in a single SQLite "WHERE ... IN (...)" query
+# (kept below SQLite's default 999 host-parameter limit).
+SQLITE_IN_BATCH_SIZE = 900
+
+
+# ---------------------------------------------------------------------------
+# Embedding Model & Vector Search
+# ---------------------------------------------------------------------------
+
+# Sentence-transformer model name (must match the local Hugging Face cache).
+EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
+
+# Vector dimension produced by EMBEDDING_MODEL_NAME (used for LanceDB Arrow schema).
+EMBEDDING_DIM = 384
+
+# Mini-batch size passed to model.encode() per CPU forward pass (8-16 stays CPU-cache-friendly
+# without changing total vector count: 1 chunk still produces 1 vector).
+EMBEDDING_BATCH_SIZE = 8
+
+# Inference device passed to SentenceTransformer ("cpu" or "cuda").
+EMBEDDING_DEVICE = "cpu"
+
+# Force offline loading from local cache so searches/builds never block on network calls.
+EMBEDDING_LOCAL_FILES_ONLY = True
+
+# Distance metric used by LanceDB vector similarity queries ("cosine", "l2", or "dot").
+LANCEDB_METRIC = "cosine"
+
+
+# ---------------------------------------------------------------------------
+# Hybrid Search & Ranking (BM25 + RRF)
+# ---------------------------------------------------------------------------
+
+# Okapi BM25 term-frequency saturation parameter (higher = repeat matches matter more).
+BM25_K1 = 1.5
+
+# Okapi BM25 length-normalization strength (0 = none, 1 = full length normalization).
+BM25_B = 0.75
+
+# Reciprocal Rank Fusion smoothing constant: score = 1 / (RRF_K + rank).
+RRF_K = 60
+
+# Default number of deduplicated file results returned by a search query.
+DEFAULT_SEARCH_LIMIT = 5
+
+# Extra candidates retrieved from BM25 and LanceDB before fusing via RRF:
+# each method fetches (limit + SEARCH_CANDIDATE_BUFFER) chunks.
+SEARCH_CANDIDATE_BUFFER = 500
+
+# Maximum fused chunks considered before deduplicating down to `limit` distinct documents:
+# RRF evaluates up to (limit * RRF_CANDIDATE_MULTIPLIER) fused entries.
+RRF_CANDIDATE_MULTIPLIER = 500
+
+# Temporary query used when running app/core/main.py directly.
+DEFAULT_QUERY = "health"
+
+
+# ---------------------------------------------------------------------------
+# V1 User-Mode Filesystem Monitoring & Reconciliation
+# ---------------------------------------------------------------------------
+
+# Additional Windows profile/system directories excluded during user-mode watching
+# and reconciliation (matched case-insensitively alongside EXCLUDED_DIRS and dot-dirs).
+MONITOR_EXTRA_EXCLUDED_DIR_NAMES = {
+    "Application Data",
+    "Local Settings",
+    "Cookies",
+    "NetHood",
+    "PrintHood",
+    "Recent",
+    "SendTo",
+    "Start Menu",
+    "Templates",
+    "My Documents",
+    "OneDriveTemp",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+}
+MONITOR_EXCLUDED_DIRS = EXCLUDED_DIRS | {
+    name.casefold() for name in MONITOR_EXTRA_EXCLUDED_DIR_NAMES
+}
+
+# Debounce window for collapsing rapid filesystem modification events (seconds).
+MONITOR_DEBOUNCE_SECONDS = 1.5
+
+# Retry parameters when a file is still being written or temporarily locked.
+MONITOR_FILE_STABILITY_WAIT_SECONDS = 0.5
+MONITOR_FILE_RETRY_ATTEMPTS = 5
+MONITOR_FILE_RETRY_DELAY_SECONDS = 0.5
+
+# Default interval between background metadata reconciliations (24 hours).
+RECONCILIATION_INTERVAL_SECONDS = 24 * 60 * 60
+
+

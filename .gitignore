@@ -1,0 +1,17 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local runtime search databases & caches
+search.db
+search.db-shm
+search.db-wal
+test_state.db
+cache/

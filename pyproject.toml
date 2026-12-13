@@ -1,0 +1,21 @@
+[project]
+name = "big-one"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "cryptography>=49.0.0",
+    "nltk>=3.10.0",
+    "numpy>=2.0.0",
+    "psutil>=7.2.2",
+    "pypdf>=6.14.2",
+    "python-docx>=1.2.0",
+    "sentence-transformers>=5.6.1",
+    "watchdog>=6.0.0",
+    "pywin32>=311; sys_platform == 'win32'",
+    "lancedb>=0.41.0",
+]
+
+[tool.uv]
+package = false
