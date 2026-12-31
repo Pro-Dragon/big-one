@@ -15,6 +15,7 @@ dependencies = [
     "watchdog>=6.0.0",
     "pywin32>=311; sys_platform == 'win32'",
     "lancedb>=0.41.0",
+    "pyside6-essentials>=6.12; sys_platform == 'win32'",
 ]
 
 [tool.uv]

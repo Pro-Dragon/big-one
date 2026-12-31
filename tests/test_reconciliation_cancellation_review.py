@@ -127,8 +127,7 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_selection_change_cancels_mid_scan_discards_stale_and_restarts(self):
-        self.folder_store.add_folder("Documents")
-        self.folder_store.add_folder("Downloads")
+        self.folder_store.configure_initial_root("Downloads")
         d1 = self.docs / "doc1.txt"
         dl1 = self.downloads / "dl1.txt"
         p1 = self.projects / "proj1.txt"
@@ -160,13 +159,15 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
 
         def tracking_scandir(path):
             scanned_dirs.append((threading.get_ident(), Path(path).name))
-            if (
-                Path(path) in (self.docs, self.downloads)
-                and not first_scan_entered.is_set()
-            ):
+            if Path(path) == self.downloads and not first_scan_entered.is_set():
                 first_scan_entered.set()
                 first_scan_gate.wait(timeout=3.0)
             return real_scandir(path)
+
+        # Create a sibling sub-file under Downloads so we confirm subdirs are not scanned after cancel.
+        dl_sub = self.downloads / "Sub"
+        dl_sub.mkdir(exist_ok=True)
+        (dl_sub / "sub.txt").write_text("Download subdir.", encoding="utf-8")
 
         # Enqueue a Watchdog event that must stay queued until AFTER replacement cycle finishes.
         self.watchdog_queue.enqueue(
@@ -186,13 +187,14 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
                 scan_tid = t.ident
                 self.assertTrue(first_scan_entered.wait(timeout=2.0))
 
-                # Enqueue an obsolete dir follow-up, then change folder selections!
+                # Enqueue an obsolete dir follow-up, then change single root to Projects!
                 r_dir = self.reconciler.reconcile_directory(
-                    self.docs, apply_directly=False
+                    self.downloads, apply_directly=False
                 )
                 self.assertTrue(r_dir.deferred)
 
-                self.folder_store.set_folders(["Documents", "Projects"])
+                self.folder_store.initiate_recovery("user_requested")
+                self.folder_store.begin_root_recovery("Projects")
                 self.assertTrue(self.reconcile_queue.is_cycle_cancelled())
 
                 first_scan_gate.set()
@@ -201,11 +203,10 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
             # Cancelled cycle did NOT update last_reconciled_at and must NOT leave stale ops.
             self.assertIsNone(self.reconciler.get_last_reconciled_at())
             self.assertEqual(self.reconcile_queue.pending_count(), 0)
-            # Only the first root was scanned on Cycle 1 before cancellation stopped the rest!
+            # Only the root Downloads was scanned on Cycle 1 before cancellation stopped Sub!
             cycle1_scans = [name for tid, name in scanned_dirs if tid == scan_tid]
             self.assertEqual(len(cycle1_scans), 1)
-            self.assertNotIn("Downloads", cycle1_scans)
-            self.assertNotIn("Work", cycle1_scans)
+            self.assertNotIn("Sub", cycle1_scans)
             self.assertEqual(self.watchdog_queue.pending_count(), 1)
 
             # Start worker: replacement full reconciliation runs before Watchdog, then Watchdog resumes.
@@ -222,16 +223,16 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
                 time.sleep(0.02)
 
         self.assertEqual(max_concurrent_scopes, 1)
-        self.assertIsNotNone(self.index_manager.get_document_by_path(d1))
+        self.assertIsNone(self.index_manager.get_document_by_path(d1))
         self.assertIsNotNone(self.index_manager.get_document_by_path(p1))
         self.assertIsNotNone(self.index_manager.get_document_by_path(live))
-        # Downloads was removed in set_folders -> dl1 was NOT indexed!
+        # Downloads was replaced by Projects -> dl1 was NOT indexed!
         self.assertIsNone(self.index_manager.get_document_by_path(dl1))
         self.assertIsNotNone(self.reconciler.get_last_reconciled_at())
         self.assertEqual(self.folder_store.list_failed_files(), [])
 
     def test_selection_change_during_drain_preserves_committed_and_discards_pending(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         f_first = self.docs / "01_committed.txt"
         f_second = self.docs / "02_pending_discarded.txt"
         f_new_folder = self.downloads / "03_new_folder.txt"
@@ -260,8 +261,9 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
             self.assertTrue(entered_first.wait(timeout=2.0))
 
             # While 01_committed.txt is executing in-flight and 02_pending_discarded.txt is pending:
-            # User removes Documents and adds Downloads!
-            self.folder_store.set_folders(["Downloads"])
+            # User initiates recovery and switches to Downloads!
+            self.folder_store.initiate_recovery("user_requested")
+            self.folder_store.begin_root_recovery("Downloads")
             # 02_pending_discarded.txt must be immediately discarded from Cycle 1's pending queue.
             self.assertEqual(self.reconcile_queue.pending_count(), 0)
             self.assertTrue(self.reconcile_queue.is_cycle_cancelled())
@@ -286,12 +288,26 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
         self.assertIsNotNone(self.index_manager.get_document_by_path(f_new_folder))
         self.assertIsNotNone(self.reconciler.get_last_reconciled_at())
 
-    def test_exclusion_change_cancels_active_reconciliation_and_prunes_excluded(self):
-        self.folder_store.add_folder("Documents")
+    def test_builtin_exclusions_ignored_and_recovery_cancels_and_prunes(self):
+        self.folder_store.configure_initial_root("Documents")
         allowed = self.docs / "allowed.txt"
-        work_file = self.work / "secret_work.txt"
+        work_file = self.work / "child_work.txt"
+        git_dir = self.docs / ".git"
+        git_dir.mkdir(exist_ok=True)
+        git_file = git_dir / "ignored_git.txt"
+        node_dir = self.docs / "node_modules"
+        node_dir.mkdir(exist_ok=True)
+        node_file = node_dir / "ignored_node.txt"
         allowed.write_text("Python allowed doc.", encoding="utf-8")
-        work_file.write_text("Python work doc.", encoding="utf-8")
+        work_file.write_text("Python child work doc.", encoding="utf-8")
+        git_file.write_text("Python internal git excluded.", encoding="utf-8")
+        node_file.write_text("Python internal node excluded.", encoding="utf-8")
+
+        self.reconciler.reconcile_all(apply_directly=True)
+        self.assertIsNotNone(self.index_manager.get_document_by_path(allowed))
+        self.assertIsNotNone(self.index_manager.get_document_by_path(work_file))
+        self.assertIsNone(self.index_manager.get_document_by_path(git_file))
+        self.assertIsNone(self.index_manager.get_document_by_path(node_file))
 
         scan_entered = threading.Event()
         scan_gate = threading.Event()
@@ -311,22 +327,24 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
             t.start()
             self.assertTrue(scan_entered.wait(timeout=2.0))
 
-            changed = self.folder_store.set_excluded_dirs(["Work"])
-            self.assertTrue(changed)
+            self.folder_store.initiate_recovery("user_requested")
+            res = self.folder_store.begin_root_recovery("Downloads")
+            self.assertTrue(res.ok)
             self.assertTrue(self.reconcile_queue.is_cycle_cancelled())
 
             scan_gate.set()
             t.join(timeout=3.0)
 
         self._drain_reconcile()
-        self.assertIsNotNone(self.index_manager.get_document_by_path(allowed))
+        self.assertIsNone(self.index_manager.get_document_by_path(allowed))
         self.assertIsNone(self.index_manager.get_document_by_path(work_file))
 
     def test_stale_cycle_enqueue_rejected_after_cancellation(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         cycle_id = self.reconcile_queue.begin_cycle(is_full=True)
         assert cycle_id is not None
-        self.folder_store.add_folder("Downloads")
+        self.folder_store.initiate_recovery("user_requested")
+        self.folder_store.begin_root_recovery("Downloads")
         self.assertTrue(self.reconcile_queue.is_cycle_cancelled(cycle_id))
 
         stale_file = self.docs / "stale.txt"
@@ -343,7 +361,7 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_ordinary_overflow_periodic_and_dir_requests_do_not_cancel(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         d1 = self.docs / "active_doc.txt"
         d1.write_text("Python active cycle doc.", encoding="utf-8")
 
@@ -376,7 +394,7 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_reconcile_directory_move_queue_mode_success_failure_cancellation_and_recovery(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         src_doc = self.work / "moved_notes.txt"
         src_doc.write_text("Python project notes inside work.", encoding="utf-8")
         self._drain_reconcile()
@@ -440,7 +458,8 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
             )
             t.start()
             self.assertTrue(scan_entered.wait(timeout=2.0))
-            self.folder_store.add_folder("Downloads")
+            self.folder_store.initiate_recovery("user_requested")
+            self.folder_store.begin_root_recovery("Downloads")
             scan_gate.set()
             t.join(timeout=3.0)
 
@@ -458,7 +477,7 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_inaccessible_indexed_file_removed_everywhere_while_inaccessible_dir_preserved(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         secret_file = self.docs / "confidential_salary.txt"
         healthy_file = self.docs / "public_guide.txt"
         dir_doc = self.locked_dir / "protected_inside_dir.txt"
@@ -583,11 +602,11 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
         self.assertGreaterEqual(repaired["orphan_lancedb_docs_removed"], 1)
 
     def test_cleanup_failed_files_removes_deselected_path_even_on_lstat_error(self):
-        self.folder_store.add_folder("Documents")
-        self.folder_store.add_folder("Downloads")
+        self.folder_store.configure_initial_root("Downloads")
         bad_dl = self.downloads / "unreadable_in_removed_folder.pdf"
         self.folder_store.add_failed_file(bad_dl)
-        self.folder_store.remove_folder("Downloads")
+        self.folder_store.initiate_recovery("user_requested")
+        self.folder_store.begin_root_recovery("Documents")
 
         real_lstat = os.lstat
 
@@ -607,7 +626,7 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_setup_exceptions_and_followup_exception_keep_worker_alive(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
 
         # 29a: reconcile_all setup failure after begin_cycle releases cycle
         with patch.object(
@@ -676,12 +695,12 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
 
     def test_shutdown_during_cancellation_and_fresh_apply_directly_timestamp(self):
         # 32: Fresh install apply_directly=True updates last_reconciled_at
-        self.assertFalse(self.folder_store.has_configured_folders())
+        self.assertFalse(self.folder_store.has_configured_root())
         self.reconciler.reconcile_all(apply_directly=True)
         self.assertIsNotNone(self.reconciler.get_last_reconciled_at())
 
         # 31: Shutdown while a cancelled cycle's retryable op fails does not populate failed_files
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         doc = self.docs / "shutdown_cancel.txt"
         doc.write_text("Python shutdown cancel test.", encoding="utf-8")
 
@@ -697,7 +716,8 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
             self.reconciler.reconcile_all(apply_directly=False)
             self.worker.start()
             self.assertTrue(entered.wait(timeout=2.0))
-            self.folder_store.add_folder("Downloads")
+            self.folder_store.initiate_recovery("user_requested")
+            self.folder_store.begin_root_recovery("Downloads")
             self.worker._stop_event.set()
             self.reconcile_queue.close()
             gate.set()
@@ -706,7 +726,7 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
         self.assertEqual(self.folder_store.list_failed_files(), [])
 
     def test_metadata_accessible_but_open_or_extract_permission_error_preserves_index(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         doc_open = self.docs / "open_denied.txt"
         doc_extract = self.docs / "extract_denied.txt"
         doc_open.write_text("Python open denied baseline.", encoding="utf-8")
@@ -765,7 +785,7 @@ class TestReconciliationCancellationAndLifecycle(unittest.TestCase):
         )
 
     def test_sharing_and_lock_violations_retry_and_preserve_index(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         sharing_doc = self.docs / "sharing_retry.txt"
         lock_doc = self.docs / "lock_stat_violation.txt"
         sharing_doc.write_text("Python sharing violation test.", encoding="utf-8")

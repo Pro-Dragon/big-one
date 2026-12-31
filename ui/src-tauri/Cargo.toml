@@ -1,0 +1,30 @@
+[package]
+name = "big-one-ui"
+version = "1.0.0"
+edition = "2021"
+description = "Lightweight React + Tauri v2 desktop client for Big-one"
+
+[lib]
+name = "big_one_ui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# Core desktop shell + system tray icon support
+tauri = { version = "2", features = ["tray-icon"] }
+# Native Windows folder picker dialog
+tauri-plugin-dialog = "2"
+# Focus existing window instead of opening a second GUI copy
+tauri-plugin-single-instance = "2"
+# JSON serialization for Named Pipe messages
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# SHA-256 to match Python's control_pipe_name(db_path) hash
+sha2 = "0.10"
+
+# Tiny Win32 subset used ONLY to wait for the Python daemon PID to exit
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+

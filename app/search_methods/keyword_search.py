@@ -1,22 +1,33 @@
 from collections import Counter
 import math
+from pathlib import Path
 import sqlite3
 import string
 import unicodedata
 
 from app.config import (
     BM25_B,
+    BM25_FUZZY_ENABLED,
+    BM25_FUZZY_MAX_EXPANSIONS,
+    BM25_FUZZY_TERM_WEIGHT,
     BM25_K1,
     SEARCH_DB_PATH,
     STOP_WORDS_PATH,
 )
+from app.core.search_policy import (
+    assert_search_available,
+    resolve_doc_generation_column,
+    resolve_search_eligibility,
+)
 from app.lib.load_data import load_stop_words as stop_words_function
 from nltk.stem import PorterStemmer
+
+_UNSET_GENERATION = object()
 
 DEFAULT_SEARCH_DB = SEARCH_DB_PATH
 stop_words = stop_words_function(STOP_WORDS_PATH)
 stemmer = PorterStemmer()
-_ASCII_PUNCT_TABLE = str.maketrans("", "", string.punctuation)
+_ASCII_PUNCT_TABLE = str.maketrans({ch: " " for ch in string.punctuation})
 
 
 CREATE_POSTINGS = """
@@ -58,12 +69,27 @@ CREATE_POSTINGS_CHUNK_INDEX = """
 class Bm25Search:
     """Chunk-level Okapi BM25 index stored in SQLite (no raw text stored)."""
 
-    def __init__(self, conn: sqlite3.Connection | None = None):
+    def __init__(
+        self,
+        conn: sqlite3.Connection | None = None,
+        *,
+        read_only: bool = False,
+    ):
         self._owns_conn = conn is None
+        self._read_only = bool(read_only)
         if conn is None:
-            conn = sqlite3.connect(DEFAULT_SEARCH_DB)
+            if self._read_only:
+                conn = sqlite3.connect(
+                    f"{Path(DEFAULT_SEARCH_DB).resolve(strict=False).as_uri()}?mode=ro",
+                    uri=True,
+                    timeout=5.0,
+                )
+                conn.execute("PRAGMA query_only=ON")
+            else:
+                conn = sqlite3.connect(DEFAULT_SEARCH_DB)
         self.conn = conn
-        self._create_tables()
+        if not self._read_only:
+            self._create_tables()
 
     def _migrate_postings_without_rowid(self):
         """Migrate legacy rowid bm25_postings tables to clustered WITHOUT ROWID storage."""
@@ -242,53 +268,226 @@ class Bm25Search:
     # Search
     # ---------------------------------------------------
 
-    def bm25_search(self, query: str, limit: int) -> list[tuple[int, float]]:
-        """Return top-limit (chunk_id, score) pairs for a query."""
-        if limit <= 0:
+    @staticmethod
+    def _damerau_levenshtein_bounded(a: str, b: str, max_dist: int) -> int:
+        """Optimal string alignment distance with early exit when > max_dist."""
+        la, lb = len(a), len(b)
+        if abs(la - lb) > max_dist:
+            return max_dist + 1
+        prev2: list[int] = []
+        prev = list(range(lb + 1))
+        for i in range(1, la + 1):
+            curr = [i] + [0] * lb
+            row_min = curr[0]
+            ca = a[i - 1]
+            for j in range(1, lb + 1):
+                cb = b[j - 1]
+                cost = 0 if ca == cb else 1
+                val = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+                if i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
+                    val = min(val, prev2[j - 2] + 1)
+                curr[j] = val
+                if val < row_min:
+                    row_min = val
+            if row_min > max_dist:
+                return max_dist + 1
+            prev2 = prev
+            prev = curr
+        return prev[lb]
+
+    def _fuzzy_expand_term(
+        self,
+        term: str,
+        *,
+        target_search_gen: int | None = None,
+        gen_col: str = "search_generation",
+    ) -> list[str]:
+        """Find up to N close stemmed terms using the clustered PK prefix range."""
+        if len(term) < 4 or not term[0].isalpha():
             return []
+        prefix = term[:2] if len(term) >= 5 else term[:1]
+        # Next ASCII prefix for half-open index range scan: [prefix, upper).
+        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        max_dist = 1 if len(term) <= 6 else 2
+        min_len = max(1, len(term) - max_dist)
+        max_len = len(term) + max_dist
+        if target_search_gen is not None:
+            rows = self.conn.execute(
+                f"""
+                SELECT DISTINCT p.term
+                FROM bm25_postings AS p
+                JOIN bm25_chunk_stats AS s ON p.chunk_id = s.chunk_id
+                JOIN doc_info AS di ON s.document_id = di.id
+                WHERE p.term >= ? AND p.term < ?
+                  AND LENGTH(p.term) BETWEEN ? AND ?
+                  AND di.{gen_col} = ?
+                LIMIT 5000
+                """,
+                (prefix, upper, min_len, max_len, int(target_search_gen)),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT DISTINCT term FROM bm25_postings
+                WHERE term >= ? AND term < ?
+                  AND LENGTH(term) BETWEEN ? AND ?
+                LIMIT 5000
+                """,
+                (prefix, upper, min_len, max_len),
+            ).fetchall()
+        matches: list[tuple[int, int, str]] = []
+        for (cand,) in rows:
+            if not cand or cand == term:
+                continue
+            if abs(len(cand) - len(term)) > max_dist:
+                continue
+            dist = self._damerau_levenshtein_bounded(term, cand, max_dist)
+            if dist <= max_dist:
+                matches.append((dist, abs(len(cand) - len(term)), cand))
+        matches.sort()
+        return [cand for _d, _ld, cand in matches[:BM25_FUZZY_MAX_EXPANSIONS]]
+
+    def bm25_search_with_coverage(
+        self,
+        query: str,
+        limit: int,
+        *,
+        searchable_generation: int | None | object = _UNSET_GENERATION,
+        enable_fuzzy: bool = BM25_FUZZY_ENABLED,
+    ) -> tuple[list[tuple[int, float]], dict[int, int], int]:
+        """Return ``(top_chunk_scores, chunk_distinct_term_hits, unique_query_term_count)``."""
+        if limit <= 0:
+            return [], {}, 0
 
         tokens = sentence_preprocessing(query)
         if not tokens:
-            return []
+            return [], {}, 0
+        unique_query_terms = len(set(tokens))
 
-        row = self.conn.execute(
-            "SELECT total_length, chunk_count FROM bm25_stats WHERE id = 1"
-        ).fetchone()
+        target_search_gen: int | None
+        if searchable_generation is _UNSET_GENERATION:
+            eligibility = assert_search_available(self.conn)
+            target_search_gen = (
+                eligibility.searchable_generation if eligibility.enforced else None
+            )
+        else:
+            target_search_gen = searchable_generation  # type: ignore[assignment]
 
-        if row is None or row[1] == 0 or row[0] == 0:
-            return []
+        gen_col = (
+            resolve_doc_generation_column(self.conn)
+            if target_search_gen is not None
+            else "search_generation"
+        )
+        if target_search_gen is not None:
+            doc_info_row = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'doc_info'"
+            ).fetchone()
+            if doc_info_row is None:
+                return [], {}, unique_query_terms
+            row = self.conn.execute(
+                f"""
+                SELECT COALESCE(SUM(s.length), 0), COUNT(*)
+                FROM bm25_chunk_stats AS s
+                JOIN doc_info AS di ON s.document_id = di.id
+                WHERE di.{gen_col} = ?
+                """,
+                (int(target_search_gen),),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT total_length, chunk_count FROM bm25_stats WHERE id = 1"
+            ).fetchone()
+
+        if row is None or row[1] <= 0 or row[0] <= 0:
+            return [], {}, unique_query_terms
 
         total_length, chunk_count = row
         avg_length = total_length / chunk_count
 
         scores: dict[int, float] = {}
+        chunk_terms: dict[int, set[str]] = {}
 
-        for term in tokens:
-            rows = self.conn.execute("""
+        def _fetch_postings(t: str):
+            if target_search_gen is not None:
+                return self.conn.execute(
+                    f"""
+                    SELECT p.chunk_id, p.frequency, s.length
+                    FROM bm25_postings    AS p
+                    JOIN bm25_chunk_stats AS s  ON p.chunk_id = s.chunk_id
+                    JOIN doc_info         AS di ON s.document_id = di.id
+                    WHERE p.term = ? AND di.{gen_col} = ?
+                    """,
+                    (t, int(target_search_gen)),
+                ).fetchall()
+            return self.conn.execute(
+                """
                 SELECT p.chunk_id, p.frequency, s.length
                 FROM bm25_postings    AS p
                 JOIN bm25_chunk_stats AS s ON p.chunk_id = s.chunk_id
                 WHERE p.term = ?
-            """, (term,)).fetchall()
+                """,
+                (t,),
+            ).fetchall()
 
-            if not rows:
-                continue
-
+        def _score_rows(rows, weight: float) -> dict[int, float]:
             df = len(rows)
             idf = math.log((chunk_count - df + 0.5) / (df + 0.5) + 1)
-
+            out: dict[int, float] = {}
             for chunk_id, freq, chunk_len in rows:
                 length_norm = 1 - BM25_B + BM25_B * (chunk_len / avg_length)
                 tf_score = (freq * (BM25_K1 + 1)) / (freq + BM25_K1 * length_norm)
-                score = idf * tf_score
+                out[chunk_id] = weight * idf * tf_score
+            return out
 
-                scores[chunk_id] = scores.get(chunk_id, 0.0) + score
+        def _accumulate(rows, weight: float, query_term_label: str) -> None:
+            for chunk_id, delta in _score_rows(rows, weight).items():
+                scores[chunk_id] = scores.get(chunk_id, 0.0) + delta
+                chunk_terms.setdefault(chunk_id, set()).add(query_term_label)
 
-        return sorted(
-            scores.items(),
-            key=lambda item: item[1],
-            reverse=True,
-        )[:limit]
+        for term in dict.fromkeys(tokens):
+            rows = _fetch_postings(term)
+            if rows:
+                _accumulate(rows, 1.0, term)
+                continue
+            if enable_fuzzy:
+                # Cap fuzzy contribution per (chunk_id, query_term) to the best variant
+                # so matching 3 expansions never outscores an exact term match.
+                best_fuzzy: dict[int, float] = {}
+                for alt in self._fuzzy_expand_term(
+                    term,
+                    target_search_gen=target_search_gen,
+                    gen_col=gen_col,
+                ):
+                    alt_rows = _fetch_postings(alt)
+                    if alt_rows:
+                        for cid, delta in _score_rows(
+                            alt_rows, BM25_FUZZY_TERM_WEIGHT
+                        ).items():
+                            if delta > best_fuzzy.get(cid, 0.0):
+                                best_fuzzy[cid] = delta
+                for cid, delta in best_fuzzy.items():
+                    scores[cid] = scores.get(cid, 0.0) + delta
+                    chunk_terms.setdefault(cid, set()).add(term)
+
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)[:limit]
+        coverage = {cid: len(chunk_terms[cid]) for cid, _ in ranked}
+        return ranked, coverage, unique_query_terms
+
+    def bm25_search(
+        self,
+        query: str,
+        limit: int,
+        *,
+        searchable_generation: int | None | object = _UNSET_GENERATION,
+    ) -> list[tuple[int, float]]:
+        """Return top-limit (chunk_id, score) pairs for a query."""
+        ranked, _coverage, _qterms = self.bm25_search_with_coverage(
+            query,
+            limit,
+            searchable_generation=searchable_generation,
+            enable_fuzzy=False,
+        )
+        return ranked
 
 
 def sentence_preprocessing(chunk_text: str) -> list[str]:
@@ -303,15 +502,18 @@ def punctuation_removal(chunk_text: str) -> str:
     chunk_text = chunk_text.translate(_ASCII_PUNCT_TABLE)
     if chunk_text.isascii():
         return chunk_text
-    # Strip Unicode punctuation (P), symbols like box-drawing/arrows/emoji (S),
-    # and control/private-use glyphs like PDF bullets (C) while keeping letters & digits.
+    # Replace Unicode punctuation (P), symbols like box-drawing/arrows/emoji (S),
+    # and control/private-use glyphs like PDF bullets (C) with spaces so tokens
+    # never glue together across separators.
     return "".join(
-        ch for ch in chunk_text
-        if unicodedata.category(ch)[0] not in ("P", "S", "C")
+        " " if unicodedata.category(ch)[0] in ("P", "S", "C") else ch
+        for ch in chunk_text
     )
 
 
-stop_words = {punctuation_removal(word) for word in stop_words}
+# Keep stop words un-collapsed: stripping apostrophes turns contractions like
+# "she'll"/"i'd"/"we'll" into real content words ("shell"/"id"/"well").
+stop_words = {word.strip().lower() for word in stop_words if word.strip()}
 
 
 def stop_word_removal(chunk_text: list[str]) -> list[str]:

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Callable, Iterable
 from app.monitoring.events import MonitorEvent
 
 if TYPE_CHECKING:
-    from app.monitoring.event_queue import CoalescingEventQueue
+    from app.monitoring.event_queue import ClaimedWork, CoalescingEventQueue
 
 
 @dataclass
@@ -51,9 +51,23 @@ class ReconciliationQueue:
         self._cancelled_cycles: set[int] = set()
         self._cycle_is_full = False
         self._cycle_selection_version = 0
+        self._cycle_clean_recovery = True
+        self._last_completed_clean_recovery = True
+        self._cycle_protected_prefixes: list[str] = []
+        self._cycle_protected_paths: set[str] = set()
+        self._last_protected_prefixes: list[str] = []
+        self._last_protected_paths: set[str] = set()
+        self._completing = False
 
         self._follow_up_full = False
         self._follow_up_dirs: list[str] = []
+        self._root_generation = 0
+        self._cycle_generation = 0
+        self._cycle_gen_enforced = False
+        self._cycle_baseline_seq: int | None = None
+        self._startup_dirty = False
+        self._startup_mode = False
+        self._recovery_epoch = 0
         self._on_notify: Callable[[], None] | None = None
 
     def set_notify_callback(self, callback: Callable[[], None] | None) -> None:
@@ -72,6 +86,7 @@ class ReconciliationQueue:
             or self._pending
             or self._in_flight
             or self._cycle_pending_completion
+            or self._completing
         )
 
     def _record_follow_up_locked(
@@ -91,22 +106,42 @@ class ReconciliationQueue:
         if not any(os.path.normcase(existing) == key for existing in self._follow_up_dirs):
             self._follow_up_dirs.append(norm)
 
+    def record_follow_up(
+        self,
+        *,
+        is_full: bool = False,
+        dir_path: str | None = None,
+    ) -> None:
+        """Thread-safely record a follow-up reconciliation request without starting a cycle."""
+        with self._cond:
+            if not self._closed:
+                self._record_follow_up_locked(is_full=is_full, dir_path=dir_path)
+                self._notify()
+
     # ------------------------------------------------------------------
     # Coordinated Watchdog-to-reconciliation handoff
     # ------------------------------------------------------------------
+
+    def try_acquire_watchdog_claimed(
+        self,
+        watchdog_queue: CoalescingEventQueue,
+    ) -> ClaimedWork | None:
+        """Atomically admit a ledger ``ClaimedWork`` only when reconciliation is inactive."""
+        with self._cond:
+            if self._closed or self._cycle_busy_locked():
+                return None
+            claimed = watchdog_queue.claim_next()
+            if claimed is not None:
+                self._watchdog_active = True
+            return claimed
 
     def try_acquire_watchdog_event(
         self,
         watchdog_queue: CoalescingEventQueue,
     ) -> MonitorEvent | None:
         """Atomically admit a Watchdog event only when reconciliation is inactive."""
-        with self._cond:
-            if self._closed or self._cycle_busy_locked():
-                return None
-            event = watchdog_queue.pop_ready()
-            if event is not None:
-                self._watchdog_active = True
-            return event
+        claimed = self.try_acquire_watchdog_claimed(watchdog_queue)
+        return claimed.event if claimed is not None else None
 
     def release_watchdog_slot(self) -> None:
         """Mark the current Watchdog operation finished and wake any waiting cycle."""
@@ -129,6 +164,8 @@ class ReconciliationQueue:
         is_full: bool = True,
         dir_path: str | None = None,
         wait_for_watchdog: bool = True,
+        root_generation: int | None = None,
+        baseline_seq: int | None = None,
     ) -> int | None:
         """Start the single active reconciliation cycle, or preserve as follow-up.
 
@@ -147,13 +184,18 @@ class ReconciliationQueue:
                 self._notify()
                 return None
 
+            entry_epoch = self._recovery_epoch
             self._reconcile_waiters += 1
             self._notify()
             try:
                 if wait_for_watchdog:
-                    while self._watchdog_active and not self._closed:
+                    while (
+                        self._watchdog_active
+                        and not self._closed
+                        and self._recovery_epoch == entry_epoch
+                    ):
                         self._cond.wait()
-                if self._closed:
+                if self._closed or self._recovery_epoch != entry_epoch:
                     return None
 
                 self._cycle_id += 1
@@ -163,6 +205,18 @@ class ReconciliationQueue:
                 self._cycle_cancelled = False
                 self._cycle_is_full = is_full
                 self._cycle_selection_version = selection_version
+                self._cycle_clean_recovery = True
+                self._cycle_protected_prefixes = []
+                self._cycle_protected_paths = set()
+                if root_generation is not None:
+                    self._root_generation = int(root_generation)
+                    self._cycle_gen_enforced = True
+                else:
+                    self._cycle_gen_enforced = self._recovery_epoch > 0
+                self._cycle_generation = self._root_generation
+                self._cycle_baseline_seq = (
+                    int(baseline_seq) if baseline_seq is not None else None
+                )
                 return self._cycle_id
             finally:
                 self._reconcile_waiters -= 1
@@ -220,6 +274,99 @@ class ReconciliationQueue:
             self._notify()
             return True
 
+    def cancel_for_recovery(self, new_generation: int | None = None) -> bool:
+        """Cancel active reconciliation and discard ALL pending/follow-up work for root recovery."""
+        with self._cond:
+            self._recovery_epoch += 1
+            if new_generation is not None:
+                self._root_generation = int(new_generation)
+            if self._closed:
+                self._notify()
+                return False
+            self._follow_up_dirs.clear()
+            self._follow_up_full = False
+            cycle_started = bool(
+                self._enqueueing
+                or self._pending
+                or self._in_flight
+                or self._cycle_pending_completion
+            )
+            if not cycle_started:
+                self._notify()
+                return False
+
+            self._cycle_cancelled = True
+            self._cycle_scan_succeeded = False
+            self._cancelled_cycles.add(self._cycle_id)
+            self._pending = [
+                entry
+                for entry in self._pending
+                if entry.cycle_id != self._cycle_id
+                and entry.cycle_id not in self._cancelled_cycles
+            ]
+            self._notify()
+            return True
+
+    def get_cycle_baseline_seq(self) -> int | None:
+        with self._cond:
+            return self._cycle_baseline_seq
+
+    def set_startup_mode(self, enabled: bool) -> None:
+        with self._cond:
+            self._startup_mode = bool(enabled)
+            if not enabled:
+                self._startup_dirty = False
+            self._notify()
+
+    def mark_startup_dirty(self, *, dir_path: str | None = None) -> None:
+        """Mark active startup reconciliation dirty so a follow-up full scan runs before gate opens."""
+        with self._cond:
+            if self._startup_mode:
+                self._startup_dirty = True
+                self._record_follow_up_locked(is_full=True, dir_path=dir_path)
+            else:
+                self._record_follow_up_locked(
+                    is_full=(dir_path is None), dir_path=dir_path
+                )
+            self._notify()
+
+    def has_startup_dirty(self) -> bool:
+        with self._cond:
+            return self._startup_dirty
+
+    def has_follow_up(self) -> bool:
+        with self._cond:
+            return bool(self._follow_up_full or self._follow_up_dirs or self._startup_dirty)
+
+    def clear_startup_dirty(self) -> None:
+        with self._cond:
+            self._startup_dirty = False
+
+    def is_cycle_generation_enforced(self) -> bool:
+        with self._cond:
+            return self._cycle_gen_enforced
+
+    def get_cycle_generation(self) -> int:
+        with self._cond:
+            return self._cycle_generation
+
+    def wait_for_in_flight(self, timeout: float = 5.0) -> bool:
+        """Wait until any active reconciliation waiter, scan, or executing op finishes."""
+        deadline = self._clock() + max(0.0, float(timeout))
+        with self._cond:
+            while (
+                self._in_flight
+                or self._enqueueing
+                or self._watchdog_active
+                or self._completing
+                or self._reconcile_waiters > 0
+            ):
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return True
+
     def is_cycle_cancelled(self, cycle_id: int | None = None) -> bool:
         with self._cond:
             if cycle_id is None:
@@ -233,21 +380,81 @@ class ReconciliationQueue:
                 return False
             return cid in self._cancelled_cycles
 
+    def mark_cycle_error(self, event: MonitorEvent | None = None) -> None:
+        """Record an error/incomplete failure on the current or event's cycle."""
+        with self._cond:
+            cid = (
+                self._in_flight_cycles.get(id(event), self._cycle_id)
+                if event is not None
+                else self._cycle_id
+            )
+            if cid == self._cycle_id:
+                self._cycle_clean_recovery = False
+
+    def add_protected_scopes(
+        self,
+        prefixes: Iterable[str] = (),
+        paths: Iterable[str] = (),
+        *,
+        cycle_id: int | None = None,
+    ) -> None:
+        """Record inaccessible directory prefixes or file paths whose existing docs stay protected."""
+        with self._cond:
+            target = self._cycle_id if cycle_id is None else int(cycle_id)
+            if target != self._cycle_id:
+                return
+            for p in prefixes:
+                norm = os.path.normpath(os.path.abspath(str(p)))
+                if norm not in self._cycle_protected_prefixes:
+                    self._cycle_protected_prefixes.append(norm)
+            for p in paths:
+                norm = os.path.normcase(os.path.normpath(os.path.abspath(str(p))))
+                self._cycle_protected_paths.add(norm)
+
+    def add_protected_path(
+        self,
+        path: str,
+        *,
+        event: MonitorEvent | None = None,
+    ) -> None:
+        with self._cond:
+            cid = (
+                self._in_flight_cycles.get(id(event), self._cycle_id)
+                if event is not None
+                else self._cycle_id
+            )
+            if cid != self._cycle_id:
+                return
+            norm = os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+            self._cycle_protected_paths.add(norm)
+
+    def get_last_protected_scopes(self) -> tuple[list[str], set[str]]:
+        with self._cond:
+            return list(self._last_protected_prefixes), set(self._last_protected_paths)
+
+    def is_last_completion_clean(self) -> bool:
+        with self._cond:
+            return self._last_completed_clean_recovery
+
     def finish_enqueueing(
         self,
         cycle_id: int | None = None,
         *,
         scan_succeeded: bool = True,
         cancelled: bool = False,
+        clean_scan: bool = True,
     ) -> None:
         """Mark the scanning phase finished for the active reconciliation cycle."""
         with self._cond:
             if cycle_id is not None and cycle_id != self._cycle_id:
                 return
             self._enqueueing = False
+            if not clean_scan:
+                self._cycle_clean_recovery = False
             if cancelled:
                 self._cycle_cancelled = True
                 self._cycle_scan_succeeded = False
+                self._cycle_clean_recovery = False
                 self._cancelled_cycles.add(self._cycle_id)
                 self._pending = [
                     entry
@@ -275,15 +482,23 @@ class ReconciliationQueue:
                 or self._in_flight
             )
 
+    def is_busy(self) -> bool:
+        """Return True while any cycle or its post-drain completion is still pending."""
+        with self._cond:
+            return self._cycle_busy_locked()
+
     def has_pending_completion(self) -> bool:
         """Return True when the active cycle has drained and awaits completion."""
         with self._cond:
             return bool(
-                self._cycle_pending_completion
-                and self._reconcile_waiters == 0
-                and not self._enqueueing
-                and not self._pending
-                and not self._in_flight
+                self._completing
+                or (
+                    self._cycle_pending_completion
+                    and self._reconcile_waiters == 0
+                    and not self._enqueueing
+                    and not self._pending
+                    and not self._in_flight
+                )
             )
 
     def consume_completion(self) -> tuple[bool, bool, bool, bool, int, bool, str | None]:
@@ -319,9 +534,17 @@ class ReconciliationQueue:
                     None,
                 )
             self._cycle_pending_completion = False
+            self._completing = True
             was_cancelled = self._cycle_cancelled
             self._cycle_cancelled = False
             self._cancelled_cycles.clear()
+            self._last_completed_clean_recovery = bool(
+                self._cycle_clean_recovery
+                and self._cycle_scan_succeeded
+                and not was_cancelled
+            )
+            self._last_protected_prefixes = list(self._cycle_protected_prefixes)
+            self._last_protected_paths = set(self._cycle_protected_paths)
             follow_full = self._follow_up_full
             self._follow_up_full = False
             next_dir: str | None = None
@@ -339,9 +562,32 @@ class ReconciliationQueue:
                 next_dir,
             )
 
+    def end_completion(self) -> None:
+        """Mark post-cycle cleanup and completion accounting finished."""
+        with self._cond:
+            self._completing = False
+            self._notify()
+
     # ------------------------------------------------------------------
     # Queue operations
     # ------------------------------------------------------------------
+
+    def _is_valid_cycle_event_locked(
+        self,
+        event: MonitorEvent,
+        target_cycle: int,
+    ) -> bool:
+        if not self._cycle_gen_enforced:
+            return True
+        expected_gen = (
+            self._cycle_generation
+            if target_cycle == self._cycle_id
+            else self._root_generation
+        )
+        return (
+            event.root_generation is not None
+            and event.root_generation == expected_gen
+        )
 
     def enqueue(
         self,
@@ -357,6 +603,8 @@ class ReconciliationQueue:
             if (cycle_id is not None and target_cycle != self._cycle_id) or (
                 target_cycle in self._cancelled_cycles
             ) or (target_cycle == self._cycle_id and self._cycle_cancelled):
+                return
+            if not self._is_valid_cycle_event_locked(event, target_cycle):
                 return
             self._seq += 1
             ready_at = self._clock() + max(0.0, float(delay_seconds))
@@ -387,6 +635,8 @@ class ReconciliationQueue:
             now = self._clock()
             added = False
             for event in events:
+                if not self._is_valid_cycle_event_locked(event, target_cycle):
+                    continue
                 self._seq += 1
                 self._pending.append(
                     _ReconcileEntry(
@@ -443,6 +693,8 @@ class ReconciliationQueue:
             if cid in self._cancelled_cycles or (
                 cid == self._cycle_id and self._cycle_cancelled
             ):
+                return False
+            if not self._is_valid_cycle_event_locked(event, cid):
                 return False
             self._seq += 1
             retry_event = replace(event, attempt=event.attempt + 1, source="reconciler")

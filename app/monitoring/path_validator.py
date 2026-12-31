@@ -12,9 +12,11 @@ from typing import Iterable
 
 from app.config import (
     INDEX_ROOT_DIR,
+    MONITOR_EXCLUDED_DIR_SUFFIXES,
     MONITOR_EXCLUDED_DIRS,
     SUPPORTED_EXTENSIONS,
 )
+from app.core.index_builder import normalize_file_id, normalize_volume_id
 
 _CONN_LOCKS_GUARD = threading.Lock()
 _CONN_LOCKS: dict[int, threading.RLock] = {}
@@ -37,6 +39,7 @@ def release_connection_lock(conn: sqlite3.Connection) -> None:
     with _CONN_LOCKS_GUARD:
         _CONN_LOCKS.pop(key, None)
 
+
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(
     stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400
 )
@@ -50,66 +53,148 @@ if os.name == "nt":
     _kernel32.FindFirstFileW.restype = wintypes.HANDLE
     _kernel32.FindClose.argtypes = [wintypes.HANDLE]
     _kernel32.FindClose.restype = wintypes.BOOL
+    _kernel32.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    ]
+    _kernel32.GetVolumeInformationW.restype = wintypes.BOOL
     _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 else:
     _kernel32 = None
     _INVALID_HANDLE_VALUE = -1
 
 
+def stat_volume_id(path: str | Path) -> str | None:
+    """Return normalized volume ID for ``path`` via ``os.lstat`` (with Win32 fallback)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+
+    raw_dev = getattr(st, "st_dev", 0) or 0
+    if isinstance(raw_dev, int) and raw_dev > 0:
+        return normalize_volume_id(raw_dev)
+
+    if os.name == "nt" and _kernel32 is not None:
+        anchor = os.path.splitdrive(os.path.abspath(str(path)))[0]
+        if anchor:
+            root_str = anchor if anchor.endswith("\\") else anchor + "\\"
+            serial = wintypes.DWORD(0)
+            ok = _kernel32.GetVolumeInformationW(
+                root_str,
+                None,
+                0,
+                ctypes.byref(serial),
+                None,
+                None,
+                None,
+                0,
+            )
+            if ok and serial.value > 0:
+                return f"vol32:{int(serial.value):08x}"
+    return None
+
+
+_WINDOWS_DRIVE_DISCONNECTED_ERRORS = frozenset({2, 3, 20, 21, 55, 67, 1167, 1231})
+_WINDOWS_TEMP_ACCESS_ERRORS = frozenset({5, 32, 33})
+
+
 @dataclass(frozen=True)
 class FolderValidationResult:
-    """Result of validating a user-selected monitoring folder."""
+    """Result of validating the user-selected single parent monitoring folder."""
 
     valid: bool
-    relative_path: str | None = None
+    root_path: str | None = None
     resolved_path: Path | None = None
+    relative_path: str | None = None
     reason: str | None = None
+    volume_id: str | None = None
+
+
+@dataclass(frozen=True)
+class RootHealthResult:
+    """Classification of a persisted root's availability and volume integrity."""
+
+    status: str  # "healthy" | "temporarily_unavailable" | "recovery_required"
+    reason: str | None = None
+    resolved_path: Path | None = None
+    volume_id: str | None = None
+
+
+def normalize_drive_case(path_str: str) -> str:
+    drive, tail = os.path.splitdrive(path_str)
+    if len(drive) == 2 and drive[1] == ":":
+        return drive.upper() + tail
+    return path_str
+
+
+def canonical_lexical_path(raw_path: str | Path) -> str:
+    """Normalize any path lexically without touching the filesystem."""
+    return normalize_drive_case(os.path.normpath(os.path.abspath(str(raw_path))))
+
+
+def normalize_path_key(raw_path: str | Path) -> str:
+    """Return case-normalized Windows comparison key without touching the filesystem."""
+    return os.path.normcase(canonical_lexical_path(raw_path))
 
 
 class PathValidator:
-    """Validates and normalizes paths strictly inside a fixed root boundary.
+    """Validates and normalizes paths under a single selected parent folder.
 
-    All comparisons are case-insensitive on Windows, enforce strict path-segment
-    boundaries (so ``DocumentsBackup`` is never treated as inside ``Documents``),
-    block ``..`` traversal outside ``root_dir``, and reject symlinks, directory
-    junctions, and NTFS reparse points.
+    ``root_dir`` (defaulting to ``Path.home()``) serves only as the default
+    parent folder and base for relative paths — NOT as a security boundary.
+    Folders anywhere on local drives (including drive roots like ``C:\\``)
+    are valid subjects of selection, while case-insensitive segment boundaries,
+    relative ``..`` traversal blocks, internal exclusions, and reparse-point /
+    junction / symlink blocks remain enforced.
     """
 
     def __init__(
         self,
         root_dir: str | Path | None = None,
         supported_extensions: Iterable[str] | None = None,
-        excluded_dirs: Iterable[str] | None = None,
     ):
         base = Path(root_dir) if root_dir is not None else INDEX_ROOT_DIR
-        self.root_dir = Path(os.path.normpath(os.path.abspath(str(base))))
+        self.root_dir = Path(self._normalize_drive_case(os.path.normpath(os.path.abspath(str(base)))))
         self._root_normcase = os.path.normcase(str(self.root_dir))
-        self.supported_extensions = {
+        self.supported_extensions = frozenset(
             ext.lower()
             for ext in (
                 supported_extensions
                 if supported_extensions is not None
                 else SUPPORTED_EXTENSIONS
             )
-        }
-        self.excluded_dirs = {
-            name.casefold()
-            for name in (
-                excluded_dirs
-                if excluded_dirs is not None
-                else MONITOR_EXCLUDED_DIRS
-            )
-        }
+        )
+        # Built-in internal exclusions (not user-configurable).
+        self._excluded_dirs = frozenset(MONITOR_EXCLUDED_DIRS)
+        self._excluded_dir_suffixes = tuple(
+            s.casefold() for s in MONITOR_EXCLUDED_DIR_SUFFIXES
+        )
 
-    def set_excluded_dirs(self, excluded_dirs: Iterable[str]) -> bool:
-        """Replace excluded directory names atomically; return True if changed."""
-        updated = {name.casefold() for name in excluded_dirs}
-        if updated == self.excluded_dirs:
-            return False
-        self.excluded_dirs = updated
-        return True
+    @staticmethod
+    def _normalize_drive_case(path_str: str) -> str:
+        return normalize_drive_case(path_str)
 
-    def _is_drive_relative(self, raw_str: str) -> bool:
+    def path_key(self, raw_path: str | Path) -> str:
+        """Centralized case-normalized key (works for deleted/non-existent paths)."""
+        normalized = self.normalize_path(raw_path)
+        if normalized is not None:
+            return os.path.normcase(str(normalized))
+        return normalize_path_key(raw_path)
+
+    def canonical_path_str(self, raw_path: str | Path) -> str | None:
+        """Centralized lexical absolute path string without disk resolution."""
+        normalized = self.normalize_path(raw_path)
+        return str(normalized) if normalized is not None else None
+
+    @staticmethod
+    def _is_drive_relative(raw_str: str) -> bool:
         """Return True for Windows drive-relative paths such as ``C:foo.txt``."""
         return (
             len(raw_str) >= 2
@@ -119,10 +204,11 @@ class PathValidator:
         )
 
     def normalize_path(self, raw_path: str | Path) -> Path | None:
-        """Normalize ``raw_path`` lexically and ensure it stays inside ``root_dir``.
+        """Normalize ``raw_path`` lexically without following symlinks or junctions.
 
-        Returns ``None`` if the path is empty, invalid, or escapes ``root_dir``.
-        Does not follow symlinks or directory junctions.
+        Rejects empty paths, NUL bytes, drive-relative paths, UNC network paths,
+        and relative ``..`` traversals escaping ``self.root_dir``. Valid local
+        absolute paths anywhere on disk (including ``C:\\``) are accepted.
         """
         if raw_path is None:
             return None
@@ -133,19 +219,19 @@ class PathValidator:
         if self._is_drive_relative(raw_str):
             return None
 
-        # Reject UNC paths when the configured root is not a UNC path.
+        # Reject UNC network paths unless default root_dir itself is UNC.
         if (raw_str.startswith("\\\\") or raw_str.startswith("//")) and not (
             str(self.root_dir).startswith("\\\\")
         ):
             return None
 
         if os.path.isabs(raw_str):
-            candidate_str = os.path.normpath(raw_str)
-        else:
-            candidate_str = os.path.normpath(
-                os.path.join(str(self.root_dir), raw_str)
-            )
+            norm_str = self._normalize_drive_case(os.path.normpath(raw_str))
+            return Path(norm_str)
 
+        candidate_str = self._normalize_drive_case(
+            os.path.normpath(os.path.join(str(self.root_dir), raw_str))
+        )
         candidate = Path(candidate_str)
         if not self.is_within_directory(candidate, self.root_dir):
             return None
@@ -169,32 +255,28 @@ class PathValidator:
         except ValueError:
             return False
 
-    def is_within_root(self, raw_path: str | Path) -> bool:
-        """Return True if ``raw_path`` normalizes inside ``self.root_dir``."""
-        return self.normalize_path(raw_path) is not None
-
     def to_relative(self, raw_path: str | Path) -> str | None:
-        """Convert ``raw_path`` to a normalized path relative to ``self.root_dir``.
-
-        Returns ``"."`` when ``raw_path`` refers to ``self.root_dir`` itself, or
-        ``None`` if it lies outside ``self.root_dir``.
-        """
+        """Return path relative to ``self.root_dir`` when inside it, else ``None``."""
         normalized = self.normalize_path(raw_path)
         if normalized is None:
+            return None
+        if not self.is_within_directory(normalized, self.root_dir):
             return None
         if os.path.normcase(str(normalized)) == self._root_normcase:
             return "."
         return os.path.relpath(str(normalized), str(self.root_dir))
 
     def canonicalize_existing_case(self, normalized_path: Path) -> Path:
-        """Resolve exact on-disk casing under ``root_dir`` without following links."""
-        rel = self.to_relative(normalized_path)
-        if rel is None or rel == "." or _kernel32 is None:
+        """Resolve exact on-disk casing across every segment without following links."""
+        parts = normalized_path.parts
+        if not parts:
             return normalized_path
+        if _kernel32 is None or len(parts) <= 1:
+            return Path(self._normalize_drive_case(str(normalized_path)))
 
-        current = self.root_dir
+        current = Path(self._normalize_drive_case(parts[0]))
         find_data = wintypes.WIN32_FIND_DATAW()
-        for part in Path(rel).parts:
+        for part in parts[1:]:
             candidate = current / part
             handle = _kernel32.FindFirstFileW(
                 str(candidate), ctypes.byref(find_data)
@@ -209,16 +291,14 @@ class PathValidator:
             current = current / true_name
         return current
 
-    def resolve_relative(self, rel_path: str | Path) -> Path | None:
-        """Resolve a stored relative path back to an absolute path inside ``root_dir``."""
-        if rel_path is None:
+    def resolve_root_path(self, raw_path: str | Path) -> Path | None:
+        """Resolve an absolute or ``root_dir``-relative folder specification."""
+        if raw_path is None:
             return None
-        rel_str = str(rel_path)
-        if not rel_str or rel_str.strip() == "" or "\x00" in rel_str:
-            return None
-        if os.path.isabs(rel_str) or self._is_drive_relative(rel_str):
-            return None
-        return self.normalize_path(rel_str)
+        raw_str = str(raw_path).strip()
+        if raw_str == ".":
+            return self.root_dir
+        return self.normalize_path(raw_path)
 
     def is_reparse_point(self, path: str | Path) -> bool:
         """Return True if ``path`` itself is a symlink, junction, or reparse point."""
@@ -238,45 +318,42 @@ class PathValidator:
         *,
         check_leaf: bool = True,
     ) -> tuple[bool, str | None]:
-        """Inspect ``root_dir`` and all path segments down to ``normalized_path``.
+        """Inspect all path segments from filesystem anchor down to ``normalized_path``.
 
         Returns ``(True, None)`` if safe, or ``(False, reason)`` if any segment
         is a reparse point, missing, or inaccessible.
         """
-        if self.is_reparse_point(self.root_dir):
+        parts = normalized_path.parts
+        if not parts:
+            return False, "invalid_path"
+
+        anchor = Path(self._normalize_drive_case(parts[0]))
+        try:
+            st = os.lstat(anchor)
+        except FileNotFoundError:
+            return False, "not_found"
+        except (PermissionError, OSError):
+            return False, "inaccessible"
+
+        if stat.S_ISLNK(st.st_mode):
             return False, "reparse_point"
-
-        rel = self.to_relative(normalized_path)
-        if rel is None:
-            return False, "outside_root"
-
-        if rel == ".":
-            try:
-                st = os.lstat(self.root_dir)
-            except FileNotFoundError:
-                return False, "not_found"
-            except PermissionError:
-                return False, "inaccessible"
-            except OSError:
-                return False, "inaccessible"
-            if not stat.S_ISDIR(st.st_mode):
+        if len(parts) == 1:
+            if check_leaf and not stat.S_ISDIR(st.st_mode):
                 return False, "not_a_directory"
             return True, None
 
-        parts = Path(rel).parts
-        current = self.root_dir
-        for index, part in enumerate(parts):
+        current = anchor
+        tail_parts = parts[1:]
+        for index, part in enumerate(tail_parts):
             current = current / part
-            is_leaf = index == len(parts) - 1
+            is_leaf = index == len(tail_parts) - 1
             try:
                 st = os.lstat(current)
             except FileNotFoundError:
                 if is_leaf and not check_leaf:
                     return True, None
                 return False, "not_found"
-            except PermissionError:
-                return False, "inaccessible"
-            except OSError:
+            except (PermissionError, OSError):
                 return False, "inaccessible"
 
             if stat.S_ISLNK(st.st_mode) or (
@@ -293,41 +370,87 @@ class PathValidator:
         *,
         check_leaf_dir: bool = False,
     ) -> bool:
-        """Return True if any directory segment in ``rel_path`` is excluded."""
+        """Return True if any directory segment in ``rel_path`` is internally excluded."""
         rel_str = str(rel_path)
-        if rel_str == ".":
+        if not rel_str or rel_str == ".":
             return False
         parts = Path(rel_str).parts
         dir_parts = parts if check_leaf_dir else parts[:-1]
         for part in dir_parts:
-            if part.startswith(".") or part.casefold() in self.excluded_dirs:
+            if not part or part in (".", "\\", "/"):
+                continue
+            part_cf = part.casefold()
+            if (
+                part.startswith(".")
+                or part_cf in self._excluded_dirs
+                or part_cf.endswith(self._excluded_dir_suffixes)
+            ):
                 return True
         return False
 
+    def is_excluded_path(
+        self,
+        path: Path,
+        base_root: Path | None = None,
+        *,
+        check_leaf_dir: bool = False,
+    ) -> bool:
+        """Return True if ``path`` traverses an internally excluded directory."""
+        if base_root is not None and self.is_within_directory(path, base_root):
+            rel = os.path.relpath(str(path), str(base_root))
+            return self.is_excluded_relative(rel, check_leaf_dir=check_leaf_dir)
+
+        parts = path.parts
+        # Skip filesystem anchor ('C:\\' or '/') when checking segment names.
+        check_parts = parts[1:] if parts and path.anchor else parts
+        if not check_parts:
+            return False
+        return self.is_excluded_relative(
+            Path(*check_parts), check_leaf_dir=check_leaf_dir
+        )
+
     def is_supported_file(self, path: str | Path) -> bool:
-        """Return True if ``path`` has a supported document extension."""
-        return os.path.splitext(str(path))[1].lower() in self.supported_extensions
+        """Return True if ``path`` has a supported document extension (excluding Office ``~$`` temp files)."""
+        raw = str(path)
+        if os.path.basename(raw).startswith("~$"):
+            return False
+        return os.path.splitext(raw)[1].lower() in self.supported_extensions
+
+    def _is_selection_excluded(self, normalized: Path) -> bool:
+        """Check whether a candidate selected root is blocked by internal exclusions.
+
+        When inside ``self.root_dir``, segments relative to ``self.root_dir`` are
+        checked so OS temp/profile ancestors above ``self.root_dir`` do not block
+        valid roots; outside ``self.root_dir``, the selected directory name itself
+        is checked so drive roots and outside workspaces work while explicitly
+        excluded folders (e.g. ``.git``, ``node_modules``) are still rejected.
+        """
+        if self.is_within_directory(normalized, self.root_dir):
+            return self.is_excluded_path(
+                normalized, base_root=self.root_dir, check_leaf_dir=True
+            )
+        if not normalized.name:
+            return False
+        return self.is_excluded_relative(normalized.name, check_leaf_dir=True)
 
     def validate_folder_selection(
         self,
         raw_path: str | Path,
     ) -> FolderValidationResult:
-        """Validate a folder selected by the user for V1 monitoring."""
+        """Validate a single parent folder selected by the user for monitoring."""
         normalized = self.normalize_path(raw_path)
         if normalized is None:
             return FolderValidationResult(
                 valid=False,
-                reason="outside_root",
+                reason="invalid_path",
             )
 
-        rel = self.to_relative(normalized)
-        assert rel is not None
-
-        if self.is_excluded_relative(rel, check_leaf_dir=True):
+        if self._is_selection_excluded(normalized):
             return FolderValidationResult(
                 valid=False,
-                relative_path=rel,
+                root_path=str(normalized),
                 resolved_path=normalized,
+                relative_path=self.to_relative(normalized),
                 reason="excluded_directory",
             )
 
@@ -335,8 +458,9 @@ class PathValidator:
         if not safe:
             return FolderValidationResult(
                 valid=False,
-                relative_path=rel,
+                root_path=str(normalized),
                 resolved_path=normalized,
+                relative_path=self.to_relative(normalized),
                 reason=reason,
             )
 
@@ -345,16 +469,18 @@ class PathValidator:
         except OSError:
             return FolderValidationResult(
                 valid=False,
-                relative_path=rel,
+                root_path=str(normalized),
                 resolved_path=normalized,
+                relative_path=self.to_relative(normalized),
                 reason="inaccessible",
             )
 
         if not stat.S_ISDIR(st.st_mode):
             return FolderValidationResult(
                 valid=False,
-                relative_path=rel,
+                root_path=str(normalized),
                 resolved_path=normalized,
+                relative_path=self.to_relative(normalized),
                 reason="not_a_directory",
             )
 
@@ -364,93 +490,177 @@ class PathValidator:
         except OSError:
             return FolderValidationResult(
                 valid=False,
-                relative_path=rel,
+                root_path=str(normalized),
                 resolved_path=normalized,
+                relative_path=self.to_relative(normalized),
                 reason="inaccessible",
             )
 
         canonical = self.canonicalize_existing_case(normalized)
-        canonical_rel = self.to_relative(canonical) or rel
-
         return FolderValidationResult(
             valid=True,
-            relative_path=canonical_rel,
+            root_path=str(canonical),
             resolved_path=canonical,
+            relative_path=self.to_relative(canonical),
             reason=None,
+            volume_id=stat_volume_id(canonical),
         )
 
-    def collapse_nested_selections(
+    def classify_root_health(
         self,
-        rel_paths: Iterable[str],
-    ) -> list[str]:
-        """Deduplicate and collapse nested folder selections to minimal roots."""
-        normalized_rels: dict[str, str] = {}
-        for item in rel_paths:
-            resolved = self.resolve_relative(item)
-            if resolved is None:
-                continue
-            canonical = self.canonicalize_existing_case(resolved)
-            rel = self.to_relative(canonical)
-            if rel is None:
-                continue
-            key = os.path.normcase(rel)
-            normalized_rels.setdefault(key, rel)
+        raw_path: str | Path | None,
+        expected_volume_id: str | None = None,
+    ) -> RootHealthResult:
+        """Distinguish healthy, temporarily unavailable, and permanently invalid/moved roots."""
+        if raw_path is None:
+            return RootHealthResult(status="recovery_required", reason="not_configured")
 
-        if "." in normalized_rels:
-            return ["."]
+        normalized = self.normalize_path(raw_path)
+        if normalized is None:
+            return RootHealthResult(status="recovery_required", reason="invalid_path")
 
-        ordered = sorted(
-            normalized_rels.values(),
-            key=lambda rel: (len(Path(rel).parts), os.path.normcase(rel)),
+        if self._is_selection_excluded(normalized):
+            return RootHealthResult(status="recovery_required", reason="excluded_directory")
+
+        parts = normalized.parts
+        if not parts:
+            return RootHealthResult(status="recovery_required", reason="invalid_path")
+
+        anchor = Path(self._normalize_drive_case(parts[0]))
+        try:
+            os.lstat(anchor)
+        except FileNotFoundError:
+            return RootHealthResult(
+                status="temporarily_unavailable", reason="volume_disconnected"
+            )
+        except PermissionError:
+            return RootHealthResult(
+                status="temporarily_unavailable", reason="temporary_access_denied"
+            )
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror in _WINDOWS_DRIVE_DISCONNECTED_ERRORS:
+                return RootHealthResult(
+                    status="temporarily_unavailable", reason="volume_disconnected"
+                )
+            return RootHealthResult(
+                status="temporarily_unavailable", reason="temporary_access_denied"
+            )
+
+        # Drive/anchor exists; check segments down to the selected folder.
+        safe, reason = self.inspect_chain(normalized, check_leaf=True)
+        if not safe:
+            if reason == "inaccessible":
+                return RootHealthResult(
+                    status="temporarily_unavailable", reason="temporary_access_denied"
+                )
+            return RootHealthResult(
+                status="recovery_required", reason=reason or "root_missing_or_invalid"
+            )
+
+        try:
+            st = os.lstat(normalized)
+        except FileNotFoundError:
+            return RootHealthResult(
+                status="recovery_required", reason="root_missing_or_invalid"
+            )
+        except PermissionError:
+            return RootHealthResult(
+                status="temporarily_unavailable", reason="temporary_access_denied"
+            )
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror in _WINDOWS_DRIVE_DISCONNECTED_ERRORS:
+                return RootHealthResult(
+                    status="temporarily_unavailable", reason="volume_disconnected"
+                )
+            return RootHealthResult(
+                status="temporarily_unavailable", reason="temporary_access_denied"
+            )
+
+        if not stat.S_ISDIR(st.st_mode):
+            return RootHealthResult(
+                status="recovery_required", reason="not_a_directory"
+            )
+
+        try:
+            with os.scandir(normalized) as entries:
+                next(entries, None)
+        except FileNotFoundError:
+            return RootHealthResult(
+                status="recovery_required", reason="root_missing_or_invalid"
+            )
+        except PermissionError:
+            return RootHealthResult(
+                status="temporarily_unavailable", reason="temporary_access_denied"
+            )
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror in _WINDOWS_DRIVE_DISCONNECTED_ERRORS:
+                return RootHealthResult(
+                    status="temporarily_unavailable", reason="volume_disconnected"
+                )
+            return RootHealthResult(
+                status="temporarily_unavailable", reason="temporary_access_denied"
+            )
+
+        actual_vol = stat_volume_id(normalized)
+        expected_norm = normalize_volume_id(expected_volume_id)
+        if expected_norm is not None and actual_vol is not None and actual_vol != expected_norm:
+            return RootHealthResult(
+                status="recovery_required",
+                reason="volume_mismatch",
+                volume_id=actual_vol,
+            )
+
+        canonical = self.canonicalize_existing_case(normalized)
+        return RootHealthResult(
+            status="healthy",
+            resolved_path=canonical,
+            volume_id=actual_vol,
         )
 
-        roots: list[str] = []
-        root_paths: list[Path] = []
-        for rel in ordered:
-            abs_path = self.root_dir / rel
-            if any(
-                self.is_within_directory(abs_path, existing)
-                for existing in root_paths
-            ):
-                continue
-            roots.append(rel)
-            root_paths.append(abs_path)
-
-        return roots
+    def _coerce_single_root(
+        self,
+        selected_root: str | Path | Iterable[str | Path] | None,
+    ) -> Path | None:
+        if selected_root is None:
+            return None
+        if isinstance(selected_root, (str, Path)):
+            return self.resolve_root_path(selected_root)
+        roots = list(selected_root)
+        if not roots:
+            return None
+        return self.resolve_root_path(roots[0])
 
     def is_path_monitored(
         self,
         raw_path: str | Path,
-        selected_rel_roots: Iterable[str],
+        selected_root: str | Path | Iterable[str | Path] | None,
         *,
         is_directory: bool = False,
         must_exist: bool = True,
     ) -> bool:
-        """Return True if ``raw_path`` is inside selected folders, safe, and eligible."""
+        """Return True if ``raw_path`` lies safely inside ``selected_root`` and is eligible."""
+        root_abs = self._coerce_single_root(selected_root)
+        if root_abs is None:
+            return False
+
         normalized = self.normalize_path(raw_path)
         if normalized is None:
             return False
 
-        rel = self.to_relative(normalized)
-        if rel is None:
+        if not self.is_within_directory(normalized, root_abs):
             return False
 
-        if not is_directory and rel == ".":
+        if not is_directory and os.path.normcase(str(normalized)) == os.path.normcase(
+            str(root_abs)
+        ):
             return False
 
-        if self.is_excluded_relative(rel, check_leaf_dir=is_directory):
-            return False
-
-        in_selected = False
-        for root_rel in selected_rel_roots:
-            root_abs = self.resolve_relative(root_rel)
-            if root_abs is not None and self.is_within_directory(
-                normalized, root_abs
-            ):
-                in_selected = True
-                break
-
-        if not in_selected:
+        if self.is_excluded_path(
+            normalized, base_root=root_abs, check_leaf_dir=is_directory
+        ):
             return False
 
         safe, _ = self.inspect_chain(normalized, check_leaf=must_exist)

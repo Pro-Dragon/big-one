@@ -1,0 +1,3 @@
+# Transformer and Embedding Study Guide
+Self-attention computes compatibility scores between query, key, and value projections so every token attends to relevant context across the sequence. Multi-head attention captures syntactic and semantic relationships in parallel subspaces.
+Sentence embedding models such as all-MiniLM-L6-v2 map short paragraphs into 384-dimensional unit vectors where semantic similarity is measured by cosine similarity rather than exact word overlap. Quantizing transformer weights from FP32 to INT8 reduces model memory footprint and speeds up CPU inference with minimal accuracy loss.

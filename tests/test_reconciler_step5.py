@@ -127,8 +127,7 @@ class TestReconciler(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_startup_reconciliation_new_modified_deleted_unchanged_and_backfill(self):
-        self.folder_store.add_folder("Documents")
-        self.folder_store.add_folder(r"Documents\Work")  # nested selection
+        self.folder_store.configure_initial_root("Documents")  # recursively monitors Documents\Work too
 
         keep = self.docs / "keep.txt"
         modify = self.work / "modify.txt"
@@ -191,7 +190,7 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual(len(self.bm25.bm25_search("budget", 5)), 1)
 
     def test_offline_rename_and_directory_move_skip_reembedding(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
 
         f1 = self.work / "alpha.txt"
         f2 = self.work / "beta.txt"
@@ -235,15 +234,15 @@ class TestReconciler(unittest.TestCase):
         self.assertIsNotNone(self.index_manager.get_document_by_path(extra))
 
     def test_missed_events_recovered_and_unselected_pruned(self):
-        self.folder_store.add_folder("Documents")
-        self.folder_store.add_folder("DocumentsBackup")
+        self.folder_store.configure_initial_root("Documents")
 
         doc_a = self.docs / "a.txt"
         doc_b = self.backup / "b.txt"
         doc_a.write_text("Python a.", encoding="utf-8")
         doc_b.write_text("Python backup.", encoding="utf-8")
         self.reconciler.reconcile_all(apply_directly=True)
-        self.assertEqual(self.semantic.count(), 2)
+        self.assertEqual(self.semantic.count(), 1)
+        self.assertIsNone(self.index_manager.get_document_by_path(doc_b))
 
         # Simulate missed create + missed delete inside Documents (event-loss recovery).
         missed_new = self.work / "missed.txt"
@@ -253,17 +252,28 @@ class TestReconciler(unittest.TestCase):
         r_sub = self.reconciler.reconcile_directory(self.docs, apply_directly=True)
         self.assertEqual(r_sub.created, 1)
         self.assertEqual(r_sub.deleted, 1)
-        # DocumentsBackup was untouched during subtree reconcile of Documents.
-        self.assertIsNotNone(self.index_manager.get_document_by_path(doc_b))
+        self.assertIsNotNone(self.index_manager.get_document_by_path(missed_new))
 
-        # Now unselect DocumentsBackup -> full reconcile removes doc_b.
-        self.folder_store.remove_folder("DocumentsBackup")
-        r_prune = self.reconciler.reconcile_all(apply_directly=True)
-        self.assertEqual(r_prune.deleted, 1)
+        # Recovering to DocumentsBackup indexes doc_b and prunes missed_new on completion.
+        self.folder_store.initiate_recovery("user_requested")
+        self.assertTrue(self.folder_store.begin_root_recovery("DocumentsBackup").ok)
+        self.reconciler.reconcile_all(apply_directly=True)
+        self.assertIsNotNone(self.index_manager.get_document_by_path(doc_b))
+        self.assertIsNone(self.index_manager.get_document_by_path(missed_new))
+
+        # Outside-home folder can also be selected via recovery and indexed recursively.
+        out_nested = self.outside / "SubOutside"
+        out_nested.mkdir(exist_ok=True)
+        outside_doc = out_nested / "ext.txt"
+        outside_doc.write_text("External recursive doc.", encoding="utf-8")
+        self.folder_store.initiate_recovery("user_requested")
+        self.assertTrue(self.folder_store.begin_root_recovery(self.outside).ok)
+        self.reconciler.reconcile_all(apply_directly=True)
+        self.assertIsNotNone(self.index_manager.get_document_by_path(outside_doc))
         self.assertIsNone(self.index_manager.get_document_by_path(doc_b))
 
     def test_reparse_point_skipped_and_inaccessible_dir_preserved(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
 
         valid_doc = self.work / "safe.txt"
         valid_doc.write_text("Python safe document.", encoding="utf-8")
@@ -307,7 +317,7 @@ class TestReconciler(unittest.TestCase):
         _ = r_ok
 
     def test_handled_inaccessible_path_still_completes_cycle_and_updates_last_reconciled_at(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         safe = self.docs / "safe.txt"
         safe.write_text("Python safe.", encoding="utf-8")
 
@@ -353,29 +363,32 @@ class TestReconciler(unittest.TestCase):
             reconcile_queue.close()
             watchdog_queue.close()
 
-    def test_fresh_unconfigured_preserves_index_while_removing_last_folder_prunes(self):
-        # Fresh installation (folders never configured): pre-indexed doc stays intact.
+    def test_fresh_unconfigured_preserves_index_while_completed_recovery_prunes(self):
+        # Fresh installation (root never configured): pre-indexed doc stays intact.
         legacy = self.docs / "baseline.txt"
         legacy.write_text("Python baseline doc.", encoding="utf-8")
         self.index_manager.index_file(legacy)
-        self.assertFalse(self.folder_store.has_configured_folders())
+        self.assertFalse(self.folder_store.has_configured_root())
 
         r_fresh = self.reconciler.reconcile_all(apply_directly=True)
         self.assertEqual(r_fresh.deleted, 0)
         self.assertIsNotNone(self.index_manager.get_document_by_path(legacy))
 
-        # User explicitly configures Documents, then removes the last selected folder -> prunes!
-        self.folder_store.add_folder("Documents")
-        self.assertTrue(self.folder_store.has_configured_folders())
-        self.folder_store.remove_folder("Documents")
-        self.assertEqual(self.folder_store.list_folders(), [])
+        # Initial setup -> initiating recovery preserves legacy until new root completes.
+        self.folder_store.configure_initial_root("Documents")
+        self.assertTrue(self.folder_store.has_configured_root())
+        self.folder_store.initiate_recovery("user_requested")
+        r_waiting = self.reconciler.reconcile_all(apply_directly=True)
+        self.assertTrue(r_waiting.recovery_required)
+        self.assertIsNotNone(self.index_manager.get_document_by_path(legacy))
 
-        r_emptied = self.reconciler.reconcile_all(apply_directly=True)
-        self.assertEqual(r_emptied.deleted, 1)
+        # Completing recovery to Downloads prunes obsolete Documents/baseline.txt!
+        self.assertTrue(self.folder_store.begin_root_recovery("Downloads").ok)
+        self.reconciler.reconcile_all(apply_directly=True)
         self.assertIsNone(self.index_manager.get_document_by_path(legacy))
 
     def test_overlapping_reconcile_requests_preserved_sequentially_without_overwriting(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         f1 = self.docs / "one.txt"
         f1.write_text("Python one.", encoding="utf-8")
 
@@ -404,14 +417,15 @@ class TestReconciler(unittest.TestCase):
             # active cycle state preserved and full follow-up is not lost by dir request!
             f2 = self.downloads / "two.txt"
             f2.write_text("Resume two.", encoding="utf-8")
-            self.folder_store.add_folder("Downloads")
+            self.folder_store.initiate_recovery("user_requested")
+            self.assertTrue(self.folder_store.begin_root_recovery(".").ok)
 
             r_full2 = async_reconciler.reconcile_all(apply_directly=False)
             self.assertTrue(r_full2.deferred)
             r_dir = async_reconciler.reconcile_directory(self.docs, apply_directly=False)
             self.assertTrue(r_dir.deferred)
 
-            # Drain cycle 1 (cancelled on add_folder) + replacement full cycle sequentially.
+            # Drain cycle 1 (cancelled on set_root) + replacement full cycle sequentially.
             while (
                 reconcile_queue.is_active()
                 or reconcile_queue.has_pending_completion()
@@ -427,7 +441,7 @@ class TestReconciler(unittest.TestCase):
             watchdog_queue.close()
 
     def test_failed_file_removed_on_recovery_and_on_confirmed_deletion(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         locked = self.docs / "locked_offer.txt"
         locked.write_text("Python offer letter.", encoding="utf-8")
 
@@ -451,7 +465,7 @@ class TestReconciler(unittest.TestCase):
         self.assertEqual(self.folder_store.list_failed_files(), [])
 
     def test_folder_selection_changes_during_reconciliation_use_snapshot_safely(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         doc_a = self.docs / "a.txt"
         dl_b = self.downloads / "b.txt"
         backup_c = self.backup / "c.txt"
@@ -459,19 +473,20 @@ class TestReconciler(unittest.TestCase):
         dl_b.write_text("Resume in Downloads.", encoding="utf-8")
         backup_c.write_text("Budget in Backup.", encoding="utf-8")
 
-        # Pre-index Downloads/b.txt as if it existed, or simulate adding Downloads mid-scan.
+        # Pre-index Downloads/b.txt as if it existed, then transition root mid-scan.
         self.index_manager.index_file(dl_b)
 
         real_scandir = os.scandir
 
-        def add_downloads_mid_scan(path):
+        def switch_to_parent_mid_scan(path):
             if os.path.normcase(str(path)) == os.path.normcase(str(self.docs)):
-                self.folder_store.add_folder("Downloads")
+                self.folder_store.initiate_recovery("user_requested")
+                self.folder_store.begin_root_recovery(".")
             return real_scandir(path)
 
-        # Adding Downloads mid-scan cancels r1 promptly without corrupting snapshot
+        # Changing root mid-scan cancels r1 promptly without corrupting snapshot
         # or falsely deleting Downloads/b.txt; last_reconciled_at is not updated yet.
-        with patch("os.scandir", side_effect=add_downloads_mid_scan):
+        with patch("os.scandir", side_effect=switch_to_parent_mid_scan):
             r1 = self.reconciler.reconcile_all(apply_directly=True)
         self.assertTrue(r1.selection_changed)
         self.assertTrue(r1.cancelled)
@@ -479,35 +494,43 @@ class TestReconciler(unittest.TestCase):
         self.assertIsNone(self.reconciler.get_last_reconciled_at())
         self.assertIsNotNone(self.index_manager.get_document_by_path(dl_b))
 
-        # Subsequent reconciliation uses updated ["Documents", "Downloads", "DocumentsBackup"].
-        self.folder_store.add_folder("DocumentsBackup")
+        # Subsequent reconciliation uses updated parent root and indexes DocumentsBackup too.
         r2 = self.reconciler.reconcile_all(apply_directly=True)
         self.assertFalse(r2.selection_changed)
         self.assertFalse(r2.cancelled)
         self.assertIsNotNone(self.index_manager.get_document_by_path(doc_a))
+        self.assertIsNotNone(self.index_manager.get_document_by_path(dl_b))
         self.assertIsNotNone(self.index_manager.get_document_by_path(backup_c))
         self.assertIsNotNone(self.reconciler.get_last_reconciled_at())
 
-        # Removing DocumentsBackup mid-scan cancels r3 before deleting anything.
-        def remove_backup_mid_scan(path):
-            if os.path.normcase(str(path)) == os.path.normcase(str(self.docs)):
-                self.folder_store.remove_folder("DocumentsBackup")
+        # Switching to Documents mid-scan cancels r3 before deleting Backup/Downloads.
+        switched = {"done": False}
+
+        def switch_to_docs_mid_scan(path):
+            if (
+                not switched["done"]
+                and os.path.normcase(str(path)) == os.path.normcase(str(self.docs))
+            ):
+                switched["done"] = True
+                self.folder_store.initiate_recovery("user_requested")
+                self.folder_store.begin_root_recovery("Documents")
             return real_scandir(path)
 
-        with patch("os.scandir", side_effect=remove_backup_mid_scan):
+        with patch("os.scandir", side_effect=switch_to_docs_mid_scan):
             r3 = self.reconciler.reconcile_all(apply_directly=True)
         self.assertTrue(r3.selection_changed)
         self.assertTrue(r3.cancelled)
         self.assertIsNotNone(self.index_manager.get_document_by_path(backup_c))
 
-        # Next reconciliation prunes DocumentsBackup cleanly.
+        # Next reconciliation prunes Downloads and DocumentsBackup cleanly.
         r4 = self.reconciler.reconcile_all(apply_directly=True)
         self.assertFalse(r4.selection_changed)
-        self.assertEqual(r4.deleted, 1)
+        self.assertIsNone(self.index_manager.get_document_by_path(dl_b))
         self.assertIsNone(self.index_manager.get_document_by_path(backup_c))
+        self.assertIsNotNone(self.index_manager.get_document_by_path(doc_a))
 
     def test_queue_dispatch_and_periodic_schedule_separate_from_last_usn(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         note = self.docs / "queued.txt"
         note.write_text("Python queued reconciliation.", encoding="utf-8")
 

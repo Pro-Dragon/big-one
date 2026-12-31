@@ -1,0 +1,3 @@
+Lenovo ThinkPad E14 Gen 5 — Hardware Warranty Record.
+Serial Number: PF4X9K2M. Purchase Date: 2025-03-14. Extended Onsite Support valid until 2028-03-13.
+Battery health dropped below 78 percent capacity in November 2026; diagnostic ticket HW-7712 opened for free battery pack replacement under sealed battery coverage. Keep original invoice copy ready for the technician visit and back up local SSD files before handing over the motherboard.

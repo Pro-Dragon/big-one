@@ -52,6 +52,11 @@ class MonitorEvent:
     source: str = "watchdog"
     reason: str | None = None
     attempt: int = 0
+    root_generation: int | None = None
+    src_doc_id: int | None = None
+    src_volume_id: str | None = None
+    src_file_id: str | None = None
+    baseline_seq: int | None = None
 
 
 @runtime_checkable

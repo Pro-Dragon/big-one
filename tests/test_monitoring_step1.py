@@ -1,4 +1,4 @@
-"""Unit tests for Step 1: PathValidator and FolderStore (V1 user-mode monitoring)."""
+"""Unit tests for Step 1 / Stage 1: PathValidator and single-root FolderStore + migration."""
 
 import os
 from pathlib import Path
@@ -9,7 +9,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from app.monitoring.folder_store import FolderStore
+from app.monitoring.folder_store import (
+    AmbiguousRootMigrationError,
+    FolderStore,
+)
 from app.monitoring.path_validator import PathValidator
 
 
@@ -46,14 +49,21 @@ class TestPathValidator(unittest.TestCase):
     def test_normalizes_and_converts_relative_paths(self):
         self.assertEqual(self.validator.to_relative(self.root), ".")
         self.assertEqual(self.validator.to_relative("."), ".")
-        self.assertEqual(self.validator.to_relative("Documents/Work/"), r"Documents\Work")
+        self.assertEqual(
+            self.validator.to_relative("Documents/Work/"), r"Documents\Work"
+        )
         self.assertEqual(
             self.validator.normalize_path("Documents/Work/report.pdf"),
             self.docs_sub / "report.pdf",
         )
+        # Paths outside default home are normalized cleanly without failing.
+        self.assertEqual(
+            self.validator.normalize_path(self.outside / "notes.txt"),
+            self.outside / "notes.txt",
+        )
+        self.assertIsNone(self.validator.to_relative(self.outside))
 
     def test_case_insensitive_boundary_and_prefix_trap(self):
-        # Exact boundary and nested child work case-insensitively.
         self.assertTrue(
             self.validator.is_within_directory(
                 str(self.docs_sub).lower(),
@@ -71,7 +81,7 @@ class TestPathValidator(unittest.TestCase):
             self.validator.is_within_directory(self.docs_backup, self.docs)
         )
 
-    def test_blocks_traversal_and_invalid_paths_outside_root(self):
+    def test_blocks_relative_traversal_and_malformed_paths(self):
         invalid_inputs = [
             "",
             "   ",
@@ -79,18 +89,20 @@ class TestPathValidator(unittest.TestCase):
             "..",
             r"..\outside",
             r"Documents\..\..\outside",
-            str(self.outside),
-            str(self.outside / "secret.txt"),
-            r"C:\Windows\System32",
             "C:relative.txt",
             r"\\server\share\file.txt",
         ]
         for candidate in invalid_inputs:
             with self.subTest(candidate=candidate):
                 self.assertIsNone(self.validator.normalize_path(candidate))
-                self.assertFalse(self.validator.is_within_root(candidate))
 
-    def test_supported_extensions_and_excluded_directories(self):
+        # Absolute local paths outside Path.home() and drive roots ARE valid paths.
+        self.assertIsNotNone(self.validator.normalize_path(self.outside))
+        self.assertIsNotNone(self.validator.normalize_path(self.outside / "secret.txt"))
+        if os.name == "nt":
+            self.assertEqual(self.validator.normalize_path("c:\\"), Path("C:\\"))
+
+    def test_supported_extensions_and_internal_excluded_directories(self):
         for name in ("a.pdf", "b.PDF", "c.docx", "d.txt", "e.md"):
             self.assertTrue(self.validator.is_supported_file(name))
         for name in ("a.exe", "b.py", "c.jpg", "noext"):
@@ -102,26 +114,56 @@ class TestPathValidator(unittest.TestCase):
         self.assertTrue(
             self.validator.is_excluded_relative(r"Documents\.git\HEAD")
         )
+        self.assertTrue(
+            self.validator.is_excluded_relative(r"workspace\node_modules\pkg.md")
+        )
+        self.assertTrue(
+            self.validator.is_excluded_relative(r"workspace\__pycache__\info.txt")
+        )
+        for excluded in (
+            r"project\target\debug\readme.md",
+            r"dev\cargo\registry\notes.txt",
+            r"dev\rustup\toolchains\readme.md",
+            r"venv\Lib\site-packages\pkg\README.md",
+            r"venv\Lib\site-packages\pkg.dist-info\METADATA.txt",
+            r"venv\Lib\site-packages\pkg.egg-info\notes.txt",
+        ):
+            self.assertTrue(
+                self.validator.is_excluded_relative(excluded),
+                f"Expected excluded: {excluded}",
+            )
         self.assertFalse(
             self.validator.is_excluded_relative(r"Documents\Work\notes.txt")
         )
 
-    def test_validate_folder_selection_allows_root_and_subfolders_but_rejects_excluded(self):
+    def test_validate_folder_selection_allows_outside_home_and_drive_roots_but_rejects_excluded(self):
         root_res = self.validator.validate_folder_selection(".")
         self.assertTrue(root_res.valid)
-        self.assertEqual(root_res.relative_path, ".")
+        self.assertEqual(root_res.resolved_path, self.root)
 
         docs_res = self.validator.validate_folder_selection(self.docs)
         self.assertTrue(docs_res.valid)
-        self.assertEqual(docs_res.relative_path, "Documents")
+        self.assertEqual(docs_res.resolved_path, self.docs)
+
+        # Outside Path.home() is now allowed as a parent selection!
+        outside_res = self.validator.validate_folder_selection(self.outside)
+        self.assertTrue(outside_res.valid)
+        self.assertEqual(outside_res.resolved_path, self.outside)
+
+        # Drive root (e.g. C:\) is selectable when accessible.
+        if os.name == "nt":
+            drive_root = Path(self.tmp.name).anchor
+            drive_res = self.validator.validate_folder_selection(drive_root)
+            self.assertTrue(drive_res.valid, f"Drive root rejected: {drive_res.reason}")
+            self.assertEqual(drive_res.resolved_path, Path(drive_root.upper()))
 
         appdata_res = self.validator.validate_folder_selection(self.appdata)
         self.assertFalse(appdata_res.valid)
         self.assertEqual(appdata_res.reason, "excluded_directory")
 
-        outside_res = self.validator.validate_folder_selection(self.outside)
-        self.assertFalse(outside_res.valid)
-        self.assertEqual(outside_res.reason, "outside_root")
+        git_res = self.validator.validate_folder_selection(self.dot_git)
+        self.assertFalse(git_res.valid)
+        self.assertEqual(git_res.reason, "excluded_directory")
 
         note = self.docs / "note.txt"
         note.write_text("hello", encoding="utf-8")
@@ -130,7 +172,6 @@ class TestPathValidator(unittest.TestCase):
         self.assertEqual(file_res.reason, "not_a_directory")
 
     def test_reparse_point_junction_and_symlink_blocked(self):
-        # Create a real Windows directory junction (works without admin privileges).
         junction = self.root / "DocsJunction"
         proc = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(junction), str(self.outside)],
@@ -149,16 +190,12 @@ class TestPathValidator(unittest.TestCase):
             self.assertFalse(
                 self.validator.is_path_monitored(
                     junction / "secret.txt",
-                    ["."],
+                    self.root,
                     is_directory=False,
                     must_exist=True,
                 )
             )
 
-        # Also test mocked reparse-point and symlink lstat attributes deterministically.
-        fake_reparse_stat = os.stat_result(
-            (stat.S_IFDIR | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0)
-        )
         with patch("os.lstat") as mock_lstat:
             mock_stat = type(
                 "FakeStat",
@@ -183,7 +220,6 @@ class TestPathValidator(unittest.TestCase):
             )()
             mock_lstat.return_value = mock_symlink
             self.assertTrue(self.validator.is_reparse_point(self.docs))
-        _ = fake_reparse_stat
 
     def test_inaccessible_folder_and_disappearing_file_handled_gracefully(self):
         with patch("os.scandir", side_effect=PermissionError("Access denied")):
@@ -196,59 +232,53 @@ class TestPathValidator(unittest.TestCase):
             self.assertFalse(res.valid)
             self.assertEqual(res.reason, "inaccessible")
 
-        # Missing file is rejected when must_exist=True, allowed for deleted event check.
         missing = self.docs / "gone.txt"
         self.assertFalse(
             self.validator.is_path_monitored(
-                missing, ["Documents"], is_directory=False, must_exist=True
+                missing, self.docs, is_directory=False, must_exist=True
             )
         )
         self.assertTrue(
             self.validator.is_path_monitored(
-                missing, ["Documents"], is_directory=False, must_exist=False
+                missing, self.docs, is_directory=False, must_exist=False
             )
         )
 
-    def test_is_path_monitored_enforces_selected_boundaries(self):
+    def test_is_path_monitored_enforces_single_root_and_recursive_children(self):
         doc_file = self.docs_sub / "report.pdf"
         doc_file.write_text("dummy", encoding="utf-8")
         backup_file = self.docs_backup / "report.pdf"
         backup_file.write_text("dummy", encoding="utf-8")
         ignored_ext = self.docs_sub / "script.py"
         ignored_ext.write_text("print(1)", encoding="utf-8")
+        outside_doc = self.outside / "sub" / "workspace.md"
+        outside_doc.parent.mkdir(parents=True, exist_ok=True)
+        outside_doc.write_text("# Workspace", encoding="utf-8")
 
-        selected = ["Documents"]
         self.assertTrue(
-            self.validator.is_path_monitored(doc_file, selected, is_directory=False)
+            self.validator.is_path_monitored(doc_file, self.docs, is_directory=False)
         )
         self.assertFalse(
-            self.validator.is_path_monitored(backup_file, selected, is_directory=False)
+            self.validator.is_path_monitored(backup_file, self.docs, is_directory=False)
         )
         self.assertFalse(
-            self.validator.is_path_monitored(ignored_ext, selected, is_directory=False)
+            self.validator.is_path_monitored(ignored_ext, self.docs, is_directory=False)
         )
         self.assertFalse(
-            self.validator.is_path_monitored(self.root, selected, is_directory=False)
+            self.validator.is_path_monitored(self.docs, self.docs, is_directory=False)
+        )
+        self.assertTrue(
+            self.validator.is_path_monitored(
+                outside_doc, self.outside, is_directory=False
+            )
         )
 
-    def test_collapse_nested_selections(self):
-        collapsed = self.validator.collapse_nested_selections(
-            [r"Documents\Work", "documents", "DocumentsBackup", "Downloads"]
-        )
-        self.assertEqual(collapsed, ["Documents", "DocumentsBackup", "Downloads"])
 
-        collapsed_root = self.validator.collapse_nested_selections(
-            ["Documents", ".", "Downloads"]
-        )
-        self.assertEqual(collapsed_root, ["."])
-
-
-class TestFolderStore(unittest.TestCase):
+class TestFolderStoreSingleRootAndMigration(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "home"
         self.outside = Path(self.tmp.name) / "outside"
-        self.db_path = Path(self.tmp.name) / "search.db"
         self.root.mkdir()
         self.outside.mkdir()
         (self.root / "Documents" / "Work").mkdir(parents=True)
@@ -256,6 +286,7 @@ class TestFolderStore(unittest.TestCase):
         (self.root / "Downloads").mkdir()
         (self.root / "AppData").mkdir()
 
+        self.db_path = Path(self.tmp.name) / "search.db"
         self.validator = PathValidator(root_dir=self.root)
         self.store = FolderStore(db_path=self.db_path, validator=self.validator)
 
@@ -263,48 +294,56 @@ class TestFolderStore(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def test_add_list_remove_and_persistence_across_reopen(self):
-        res1 = self.store.add_folder(self.root / "Documents")
-        res2 = self.store.add_folder("documents")  # case-insensitive duplicate
-        res3 = self.store.add_folder("Downloads")
-        self.assertTrue(res1.valid and res2.valid and res3.valid)
-        self.assertEqual(self.store.list_folders(), ["Documents", "Downloads"])
+    def test_fixed_initial_root_rejection_and_recovery_persistence(self):
+        self.assertFalse(self.store.has_configured_root())
+        self.assertIsNone(self.store.get_root())
+        self.assertEqual(self.store.get_recovery_state(), "UNCONFIGURED")
 
-        # Re-open from disk and confirm persistence.
+        # Initial setup succeeds once and persists.
+        docs_dir = self.root / "Documents"
+        init_res = self.store.configure_initial_root(docs_dir)
+        self.assertTrue(init_res.valid)
+        self.assertEqual(self.store.get_root(), docs_dir)
+        self.assertTrue(self.store.has_configured_root())
+        self.assertEqual(self.store.get_recovery_state(), "ACTIVE")
+
+        # Second initial setup or recovery while ACTIVE without initiating must be rejected.
+        dup_res = self.store.configure_initial_root(self.outside)
+        self.assertFalse(dup_res.valid)
+        self.assertEqual(dup_res.reason, "root_already_configured")
+        blocked_rec = self.store.begin_root_recovery(self.outside)
+        self.assertFalse(blocked_rec.ok)
+        self.assertEqual(blocked_rec.reason, "recovery_not_active")
+        self.assertEqual(self.store.get_root(), docs_dir)
+
+        # Explicitly initiating recovery allows relocating to an outside-home folder.
+        v_before = self.store.get_selection_version()
+        self.store.initiate_recovery("user_requested")
+        self.assertEqual(self.store.get_recovery_state(), "RECOVERY_REQUIRED")
+
+        # Invalid recovery target stays in RECOVERY_REQUIRED and preserves prior metadata.
+        bad = self.store.begin_root_recovery(self.root / "AppData")
+        self.assertFalse(bad.ok)
+        self.assertEqual(bad.reason, "excluded_directory")
+        self.assertEqual(self.store.get_recovery_state(), "RECOVERY_REQUIRED")
+
+        rec_out = self.store.begin_root_recovery(self.outside)
+        self.assertTrue(rec_out.ok)
+        self.assertEqual(self.store.get_root(), self.outside)
+        self.assertGreater(self.store.get_selection_version(), v_before)
+
+        # Persistence across reopen.
         self.store.close()
         reopened = FolderStore(db_path=self.db_path, validator=self.validator)
         try:
-            self.assertEqual(reopened.list_folders(), ["Documents", "Downloads"])
-            self.assertTrue(reopened.remove_folder("DOWNLOADS"))
-            self.assertEqual(reopened.list_folders(), ["Documents"])
+            self.assertEqual(reopened.get_root(), self.outside)
+            self.assertTrue(reopened.has_configured_root())
+            reopened.complete_root_recovery()
+            self.assertEqual(reopened.get_recovery_state(), "ACTIVE")
         finally:
             reopened.close()
 
-    def test_allows_profile_root_and_collapses_nested_selections(self):
-        self.store.add_folder(r"Documents\Work")
-        self.store.add_folder("Documents")
-        self.store.add_folder("DocumentsBackup")
-        self.assertEqual(
-            self.store.get_effective_folders(),
-            ["Documents", "DocumentsBackup"],
-        )
-
-        self.store.add_folder(".")
-        self.assertEqual(self.store.get_effective_folders(), ["."])
-        self.assertEqual(self.store.get_effective_paths(), [self.root])
-
-    def test_rejects_invalid_and_preserves_existing_on_set_folders_error(self):
-        self.store.add_folder("Documents")
-        with self.assertRaises(ValueError):
-            self.store.set_folders(["Downloads", str(self.outside)])
-        self.assertEqual(self.store.list_folders(), ["Documents"])
-
-        bad = self.store.add_folder(self.root / "AppData")
-        self.assertFalse(bad.valid)
-        self.assertEqual(self.store.list_folders(), ["Documents"])
-
     def test_monitoring_state_separate_from_app_checkpoint_and_failure_log(self):
-        # Create legacy app_checkpoint row and verify FolderStore leaves it untouched.
         self.store.conn.execute(
             "CREATE TABLE app_checkpoint (id INTEGER PRIMARY KEY CHECK (id = 1), last_usn INTEGER NOT NULL DEFAULT 0)"
         )
@@ -324,7 +363,7 @@ class TestFolderStore(unittest.TestCase):
         target = self.root / "Documents" / "locked_offer.pdf"
         locked_dir = self.root / "Documents" / "RestrictedDir"
         self.store.add_failed_file(target)
-        self.store.add_failed_file(str(target).lower())  # case-insensitive dedup
+        self.store.add_failed_file(str(target).lower())
         self.store.add_failed_file(locked_dir)
 
         cols = [
@@ -338,34 +377,139 @@ class TestFolderStore(unittest.TestCase):
         self.assertIn(str(target), failed)
         self.assertIn(str(locked_dir), failed)
 
-        # Exact normalized keyword/token matching (case-insensitive)
         matches = self.store.search_failed_files("LOCKED offer")
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0]["path"], str(target))
         self.assertTrue(matches[0]["is_failed"])
 
-        dir_matches = self.store.search_failed_files("restricteddir")
-        self.assertEqual(len(dir_matches), 1)
-        self.assertEqual(dir_matches[0]["path"], str(locked_dir))
-
-        # Must NOT match arbitrary substrings or parent profile/directory names
         self.assertEqual(self.store.search_failed_files("lock"), [])
         self.assertEqual(self.store.search_failed_files("Documents"), [])
-        self.assertEqual(self.store.search_failed_files("home"), [])
 
         self.assertTrue(self.store.remove_failed_file(target))
         self.assertTrue(self.store.remove_failed_file(locked_dir))
         self.assertEqual(self.store.list_failed_files(), [])
 
-    def test_has_configured_folders_distinguishes_fresh_vs_emptied(self):
-        self.assertFalse(self.store.has_configured_folders())
-        self.store.add_folder("Documents")
-        self.assertTrue(self.store.has_configured_folders())
-        self.store.remove_folder("Documents")
-        self.assertEqual(self.store.list_folders(), [])
-        self.assertTrue(self.store.has_configured_folders())
+    def _create_legacy_db(self, db_path: Path, rel_paths: list[tuple[str, int]], *, with_docs: bool = True):
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE monitored_folders (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                rel_path     TEXT NOT NULL,
+                rel_path_key TEXT NOT NULL UNIQUE,
+                enabled      INTEGER NOT NULL DEFAULT 1,
+                added_at     REAL NOT NULL
+            );
+            """
+        )
+        if with_docs:
+            conn.executescript(
+                """
+                CREATE TABLE doc_info (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT UNIQUE
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO doc_info (path) VALUES (?)",
+                (str(self.root / "Documents" / "baseline.pdf"),),
+            )
+            conn.execute(
+                "INSERT INTO doc_info (path) VALUES (?)",
+                (str(self.root / "Downloads" / "other.txt"),),
+            )
+        for rel, enabled in rel_paths:
+            conn.execute(
+                "INSERT INTO monitored_folders (rel_path, rel_path_key, enabled, added_at) VALUES (?, ?, ?, 1.0)",
+                (rel, rel.lower(), enabled),
+            )
+        conn.commit()
+        conn.close()
+
+    def test_migration_rule_1_zero_enabled_roots_unconfigured_and_never_infers_from_doc_info(self):
+        legacy_db = Path(self.tmp.name) / "legacy_zero.db"
+        self._create_legacy_db(legacy_db, [("Documents", 0)], with_docs=True)
+        store = FolderStore(db_path=legacy_db, validator=self.validator)
+        try:
+            self.assertFalse(store.needs_root_migration())
+            self.assertIsNone(store.get_root())
+            self.assertFalse(store.has_configured_root())
+            # Pre-existing doc_info rows must be completely preserved!
+            doc_count = store.conn.execute("SELECT COUNT(*) FROM doc_info").fetchone()[0]
+            self.assertEqual(doc_count, 2)
+        finally:
+            store.close()
+
+        # Also verify production-style DB (doc_info exists, zero monitoring tables) never infers root!
+        prod_like_db = Path(self.tmp.name) / "prod_like.db"
+        c = sqlite3.connect(prod_like_db)
+        c.execute("CREATE TABLE doc_info (id INTEGER PRIMARY KEY, path TEXT UNIQUE)")
+        c.execute("INSERT INTO doc_info (id, path) VALUES (1, ?)", (str(self.root / "Documents" / "a.txt"),))
+        c.commit()
+        c.close()
+        prod_store = FolderStore(db_path=prod_like_db, validator=self.validator)
+        try:
+            self.assertFalse(prod_store.needs_root_migration())
+            self.assertIsNone(prod_store.get_root())
+            self.assertFalse(prod_store.has_configured_root())
+            self.assertEqual(prod_store.conn.execute("SELECT COUNT(*) FROM doc_info").fetchone()[0], 1)
+        finally:
+            prod_store.close()
+
+    def test_migration_rule_2_single_enabled_root(self):
+        legacy_db = Path(self.tmp.name) / "legacy_one.db"
+        self._create_legacy_db(legacy_db, [("Documents", 1), ("Downloads", 0)])
+        store = FolderStore(db_path=legacy_db, validator=self.validator)
+        try:
+            self.assertFalse(store.needs_root_migration())
+            self.assertEqual(store.get_root(), self.root / "Documents")
+            self.assertTrue(store.has_configured_root())
+            self.assertGreaterEqual(store.get_selection_version(), 1)
+        finally:
+            store.close()
+
+    def test_migration_rule_3_multiple_nested_roots_collapse_to_existing_ancestor(self):
+        legacy_db = Path(self.tmp.name) / "legacy_nested.db"
+        self._create_legacy_db(legacy_db, [(r"Documents\Work", 1), ("Documents", 1)])
+        store = FolderStore(db_path=legacy_db, validator=self.validator)
+        try:
+            self.assertFalse(store.needs_root_migration())
+            self.assertEqual(store.get_root(), self.root / "Documents")
+            self.assertTrue(store.has_configured_root())
+        finally:
+            store.close()
+
+    def test_migration_rule_4_non_nested_multiple_roots_preserves_data_and_raises(self):
+        legacy_db = Path(self.tmp.name) / "legacy_ambiguous.db"
+        self._create_legacy_db(legacy_db, [("Documents", 1), ("Downloads", 1)])
+        store = FolderStore(db_path=legacy_db, validator=self.validator)
+        try:
+            self.assertTrue(store.needs_root_migration())
+            self.assertEqual(
+                store.get_pending_migration_roots(), ["Documents", "Downloads"]
+            )
+            with self.assertRaises(AmbiguousRootMigrationError) as ctx:
+                store.get_root()
+            self.assertEqual(ctx.exception.roots, ["Documents", "Downloads"])
+
+            with self.assertRaises(AmbiguousRootMigrationError):
+                store.snapshot_effective_selection()
+
+            # Legacy rows are still preserved intact until explicit user resolution!
+            count = store.conn.execute(
+                "SELECT COUNT(*) FROM monitored_folders WHERE enabled = 1"
+            ).fetchone()[0]
+            self.assertEqual(count, 2)
+
+            # User explicitly chooses initial single root -> resolves migration cleanly.
+            res = store.configure_initial_root(self.outside)
+            self.assertTrue(res.valid)
+            self.assertFalse(store.needs_root_migration())
+            self.assertEqual(store.get_root(), self.outside)
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -213,15 +213,17 @@ class TestIndexManager(unittest.TestCase):
         # Only 1 chunk (first chunk) was sent to the embedding model.
         self.assertEqual(len(self.encoder.encoded_batches[-1]), 1)
 
-        # Remaining chunks preserved with exact same chunk_ids; old stem purged; new stem searchable.
+        # Remaining chunks preserved on a brand-new unique staged_doc_id (no in-place mutation).
+        assert r1.document_id is not None
+        self.assertNotEqual(r1.document_id, res.document_id)
         after_chunks = [
             row[0]
             for row in self.manager.conn.execute(
                 "SELECT chunk_id FROM bm25_chunk_stats WHERE document_id = ? ORDER BY chunk_id",
-                (res.document_id,),
+                (r1.document_id,),
             ).fetchall()
         ]
-        self.assertEqual(set(tail_chunks) & set(after_chunks), set(tail_chunks))
+        self.assertTrue(set(before_chunks).isdisjoint(after_chunks))
         self.assertEqual(len(after_chunks), 3)
         self.assertEqual(self.bm25.bm25_search("draft", 5), [])
         self.assertEqual(len(self.bm25.bm25_search("resume", 5)), 1)
@@ -234,6 +236,8 @@ class TestIndexManager(unittest.TestCase):
         calls_before_2 = self.encoder.calls
         r2 = self.manager.rename_or_move(dest, dest2, is_dest_monitored=True)
         self.assertEqual(r2.status, "renamed")
+        assert r2.document_id is not None
+        self.assertNotEqual(r2.document_id, r1.document_id)
         self.assertEqual(self.encoder.calls, calls_before_2 + 1)
         self.assertEqual(len(self.encoder.encoded_batches[-1]), 1)
 
@@ -241,10 +245,11 @@ class TestIndexManager(unittest.TestCase):
             row[0]
             for row in self.manager.conn.execute(
                 "SELECT chunk_id FROM bm25_chunk_stats WHERE document_id = ? ORDER BY chunk_id",
-                (res.document_id,),
+                (r2.document_id,),
             ).fetchall()
         ]
-        self.assertEqual(set(tail_chunks) & set(after_chunks_2), set(tail_chunks))
+        self.assertTrue(set(after_chunks).isdisjoint(after_chunks_2))
+        self.assertEqual(len(after_chunks_2), 3)
         self.assertEqual(self.bm25.bm25_search("resume", 5), [])
         self.assertEqual(len(self.bm25.bm25_search("portfolio", 5)), 1)
         self.assertEqual(self.semantic.count(), 3)
@@ -333,7 +338,10 @@ class TestIndexManager(unittest.TestCase):
         dest_docx = self.docs / "signed_agreement.docx"
         src_docx.rename(dest_docx)
         calls_before = self.encoder.calls
-        self.manager.rename_or_move(src_docx, dest_docx, is_dest_monitored=True)
+        r_docx = self.manager.rename_or_move(src_docx, dest_docx, is_dest_monitored=True)
+        self.assertEqual(r_docx.status, "renamed")
+        assert r_docx.document_id is not None
+        self.assertNotEqual(r_docx.document_id, res.document_id)
         self.assertEqual(self.encoder.calls, calls_before + 1)
         self.assertEqual(len(self.encoder.encoded_batches[-1]), 1)
 
@@ -341,10 +349,11 @@ class TestIndexManager(unittest.TestCase):
             row[0]
             for row in self.manager.conn.execute(
                 "SELECT chunk_id FROM bm25_chunk_stats WHERE document_id = ? ORDER BY chunk_id",
-                (res.document_id,),
+                (r_docx.document_id,),
             ).fetchall()
         ]
-        self.assertEqual(set(chunks_before[1:]) & set(chunks_after), set(chunks_before[1:]))
+        self.assertEqual(len(chunks_after), len(chunks_before))
+        self.assertTrue(set(chunks_before).isdisjoint(chunks_after))
         # Original body terms in chunk 0 (preamble) and tail chunks (obligations) remain searchable alongside new stem.
         self.assertEqual(len(self.bm25.bm25_search("signed", 5)), 1)
         self.assertEqual(len(self.bm25.bm25_search("preamble", 5)), 1)
@@ -373,7 +382,10 @@ class TestIndexManager(unittest.TestCase):
         dest_txt = self.docs / "beta_handbook.txt"
         src_txt.rename(dest_txt)
         calls_before_txt = self.encoder.calls
-        self.manager.rename_or_move(src_txt, dest_txt, is_dest_monitored=True)
+        r_txt = self.manager.rename_or_move(src_txt, dest_txt, is_dest_monitored=True)
+        self.assertEqual(r_txt.status, "renamed")
+        assert r_txt.document_id is not None
+        self.assertNotEqual(r_txt.document_id, txt_res.document_id)
         self.assertEqual(self.encoder.calls, calls_before_txt + 1)
         self.assertEqual(len(self.encoder.encoded_batches[-1]), 1)
 
@@ -381,16 +393,13 @@ class TestIndexManager(unittest.TestCase):
             row[0]
             for row in self.manager.conn.execute(
                 "SELECT chunk_id FROM bm25_chunk_stats WHERE document_id = ? ORDER BY chunk_id",
-                (txt_res.document_id,),
+                (r_txt.document_id,),
             ).fetchall()
         ]
-        new_txt_first_chunk_id = self.manager._get_first_chunk_id(txt_res.document_id)
-        self.assertNotEqual(new_txt_first_chunk_id, txt_chunks_before[0])
+        new_txt_first_chunk_id = self.manager._get_first_chunk_id(r_txt.document_id)
+        self.assertEqual(new_txt_first_chunk_id, txt_chunks_after[0])
         self.assertEqual(len(txt_chunks_after), len(txt_chunks_before))
-        self.assertEqual(
-            set(txt_chunks_before[1:]),
-            set(txt_chunks_after) - {new_txt_first_chunk_id},
-        )
+        self.assertTrue(set(txt_chunks_before).isdisjoint(txt_chunks_after))
         self.assertEqual(len(self.bm25.bm25_search("beta", 5)), 1)
         self.assertEqual(len(self.bm25.bm25_search("alphaheader", 5)), 1)
         self.assertEqual(self.bm25.bm25_search("alpha", 5), [])
@@ -520,7 +529,8 @@ class TestIndexManager(unittest.TestCase):
         with patch("builtins.open", side_effect=flaky_open):
             res = self.manager.index_file(locked)
         self.assertEqual(res.status, "indexed")
-        self.assertEqual(attempts["count"], 3)
+        # 3 `_wait_until_readable` binary opens + 1 binary open inside `extract_text()`.
+        self.assertEqual(attempts["count"], 4)
 
         locked2 = self.docs / "always_locked.txt"
         locked2.write_text("Cannot read yet.", encoding="utf-8")

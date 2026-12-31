@@ -26,29 +26,41 @@ class BigOneEventHandler(FileSystemEventHandler):
         self,
         event_sink: EventSink,
         validator: PathValidator,
-        selected_roots: Iterable[str] | Callable[[], Iterable[str]],
+        selected_roots: str | Path | Iterable[str | Path] | None | Callable[[], object] = None,
         known_dirs: Iterable[str] | None = None,
+        root_generation: int | Callable[[], int | None] | None = None,
+        on_root_error: Callable[[str, str], None] | None = None,
     ):
         super().__init__()
         self.event_sink = event_sink
         self.validator = validator
         self._selected_roots = selected_roots
+        self._root_generation = root_generation
+        self._on_root_error = on_root_error
         self._dirs_lock = threading.Lock()
         self._known_dirs: set[str] = {
             self._dir_key(d) for d in (known_dirs or ())
         }
 
-    @staticmethod
-    def _dir_key(path: str | Path) -> str:
-        return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+    def _get_generation(self) -> int | None:
+        if callable(self._root_generation):
+            return self._root_generation()
+        return self._root_generation
 
-    def _get_roots(self) -> list[str]:
-        roots = (
+    def _dir_key(self, path: str | Path) -> str:
+        return self.validator.path_key(path)
+
+    def _get_roots(self) -> list[str | Path]:
+        selected = (
             self._selected_roots()
             if callable(self._selected_roots)
             else self._selected_roots
         )
-        return list(roots)
+        if selected is None:
+            return []
+        if isinstance(selected, (str, Path)):
+            return [selected]
+        return list(selected)
 
     def _canonical_str(self, raw_path: str) -> str | None:
         normalized = self.validator.normalize_path(raw_path)
@@ -105,6 +117,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                         event_type=EventType.DIR_CREATED,
                         path=path_str,
                         is_directory=True,
+                        root_generation=self._get_generation(),
                     )
                 )
             else:
@@ -113,6 +126,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                         event_type=EventType.FILE_CREATED,
                         path=path_str,
                         is_directory=False,
+                        root_generation=self._get_generation(),
                     )
                 )
         except Exception:
@@ -144,6 +158,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                     event_type=EventType.FILE_MODIFIED,
                     path=path_str,
                     is_directory=False,
+                    root_generation=self._get_generation(),
                 )
             )
         except Exception:
@@ -171,6 +186,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                         event_type=EventType.DIR_DELETED,
                         path=path_str,
                         is_directory=True,
+                        root_generation=self._get_generation(),
                     )
                 )
                 return
@@ -187,6 +203,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                         event_type=EventType.FILE_DELETED,
                         path=path_str,
                         is_directory=False,
+                        root_generation=self._get_generation(),
                     )
                 )
             elif norm.suffix == "" or self._is_known_dir(path_str):
@@ -200,6 +217,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                         event_type=EventType.DIR_DELETED,
                         path=path_str,
                         is_directory=True,
+                        root_generation=self._get_generation(),
                     )
                 )
         except Exception:
@@ -235,6 +253,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                             path=str(src_norm),
                             dest_path=dest_str,
                             is_directory=True,
+                            root_generation=self._get_generation(),
                         )
                     )
                 elif src_ok and not dest_ok and src_norm is not None:
@@ -244,6 +263,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                             event_type=EventType.DIR_DELETED,
                             path=str(src_norm),
                             is_directory=True,
+                            root_generation=self._get_generation(),
                         )
                     )
                 elif not src_ok and dest_ok and dest_str is not None:
@@ -254,6 +274,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                             path=dest_str,
                             is_directory=True,
                             reason="directory_moved_into_scope",
+                            root_generation=self._get_generation(),
                         )
                     )
                 return
@@ -276,6 +297,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                         path=str(src_norm),
                         dest_path=dest_str,
                         is_directory=False,
+                        root_generation=self._get_generation(),
                     )
                 )
             elif src_ok and not dest_ok and src_norm is not None:
@@ -284,6 +306,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                         event_type=EventType.FILE_DELETED,
                         path=str(src_norm),
                         is_directory=False,
+                        root_generation=self._get_generation(),
                     )
                 )
             elif not src_ok and dest_ok and dest_str is not None:
@@ -292,6 +315,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                         event_type=EventType.FILE_CREATED,
                         path=dest_str,
                         is_directory=False,
+                        root_generation=self._get_generation(),
                     )
                 )
         except Exception:
@@ -302,8 +326,11 @@ class BigOneEventHandler(FileSystemEventHandler):
             )
 
     def on_error(self, watch_path: str, reason: str) -> None:
-        """Flag a watched root for reconciliation after overflow or read error."""
+        """Flag a watched root for health check or reconciliation after read error/overflow."""
         try:
+            if self._on_root_error is not None:
+                self._on_root_error(watch_path, reason)
+
             roots = self._get_roots()
             if not roots:
                 return
@@ -315,6 +342,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                         path=str(self.validator.root_dir),
                         is_directory=True,
                         reason=reason,
+                        root_generation=self._get_generation(),
                     )
                 )
                 return
@@ -328,6 +356,7 @@ class BigOneEventHandler(FileSystemEventHandler):
                         path=str(norm),
                         is_directory=True,
                         reason=reason,
+                        root_generation=self._get_generation(),
                     )
                 )
         except Exception:

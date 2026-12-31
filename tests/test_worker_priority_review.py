@@ -105,7 +105,7 @@ class TestDualQueuePriorityWorker(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_reconciliation_priority_and_watchdog_accumulation_and_resume(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         rec1 = self.docs / "rec1.txt"
         rec2 = self.docs / "rec2.txt"
         rec1.write_text("Python reconciliation one.", encoding="utf-8")
@@ -160,7 +160,7 @@ class TestDualQueuePriorityWorker(unittest.TestCase):
             self.assertEqual(self.watchdog_queue.pending_count(), 0)
 
     def test_persistent_failure_recorded_without_blocking_other_reconcile_items(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         locked = self.docs / "always_locked.txt"
         healthy = self.docs / "healthy.txt"
         live = self.docs / "live_after.txt"
@@ -196,7 +196,7 @@ class TestDualQueuePriorityWorker(unittest.TestCase):
             self.assertIsNotNone(self.index_manager.get_document_by_path(live))
 
     def test_reconciliation_scan_exception_does_not_permanently_block_watchdog(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         live = self.docs / "after_crash.txt"
         live.write_text("Python after scan crash.", encoding="utf-8")
         self.watchdog_queue.enqueue(
@@ -217,7 +217,7 @@ class TestDualQueuePriorityWorker(unittest.TestCase):
         self.assertIsNotNone(self.index_manager.get_document_by_path(live))
 
     def test_live_watchdog_accumulates_during_reconcile_and_selection_change_rescans(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         initial = self.docs / "initial.txt"
         initial.write_text("Python initial file.", encoding="utf-8")
         dl_file = self.downloads / "dl.txt"
@@ -269,8 +269,9 @@ class TestDualQueuePriorityWorker(unittest.TestCase):
                 live_created = self.docs / "created_mid_reconcile.txt"
                 live_created.write_text("Python live mid reconcile.", encoding="utf-8")
 
-                # User adds Downloads while reconciliation is still running.
-                self.folder_store.add_folder("Downloads")
+                # User initiates recovery and switches root to shared parent while reconciliation runs.
+                self.folder_store.initiate_recovery("user_requested")
+                self.folder_store.begin_root_recovery(".")
 
                 scan_gate.set()
                 t.join(timeout=3.0)
@@ -295,7 +296,7 @@ class TestDualQueuePriorityWorker(unittest.TestCase):
             live_queue.close()
 
     def test_reconciliation_waits_for_active_watchdog_and_blocks_new_watchdog_until_done(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         wd_a = self.docs / "wd_a.txt"
         wd_b = self.docs / "wd_b.txt"
         rec_file = self.docs / "rec_only.txt"
@@ -374,7 +375,7 @@ class TestDualQueuePriorityWorker(unittest.TestCase):
         self.assertIn("end:wd_c.txt", events_order)
 
     def test_shutdown_interrupted_retry_does_not_mark_failed_or_delete_index(self):
-        self.folder_store.add_folder("Documents")
+        self.folder_store.configure_initial_root("Documents")
         doc = self.docs / "existing.txt"
         doc.write_text("Python original indexed text.", encoding="utf-8")
         self.index_manager.index_file(doc)

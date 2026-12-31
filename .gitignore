@@ -13,5 +13,15 @@ wheels/
 search.db
 search.db-shm
 search.db-wal
+search.db.monitor.lock
 test_state.db
 cache/
+
+# Local private eval datasets & outputs referencing personal drive paths
+evals/user_golden_dataset.json
+evals/user_golden_results*.json
+
+# React + Tauri build artifacts
+ui/node_modules/
+ui/dist/
+ui/src-tauri/target/

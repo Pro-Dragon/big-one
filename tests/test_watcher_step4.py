@@ -249,26 +249,38 @@ class TestWatchdogWatcher(unittest.TestCase):
             time.sleep(0.03)
         return collected
 
-    def test_empty_selection_and_nested_selection_dedup(self):
+    def test_empty_selection_and_single_root_watch_replacement(self):
         self.assertIsInstance(self.watcher, EventProvider)
 
-        # No folders selected -> stays idle.
+        # No root selected -> stays idle.
         self.watcher.start()
         self.assertFalse(self.watcher.is_running())
         self.assertEqual(self.watcher.watched_paths(), [])
 
-        # Nested folders -> schedules only top-level Documents watch.
-        self.store.add_folder("Documents")
-        self.store.add_folder(r"Documents\Work")
+        # Select Documents -> schedules Documents watch.
+        self.store.configure_initial_root("Documents")
         self.watcher.refresh_watches()
         self.assertTrue(self.watcher.is_running())
         self.assertEqual(self.watcher.watched_paths(), [self.docs])
+
+        # Initiate recovery -> stops watching old root.
+        self.store.initiate_recovery("user_requested")
+        self.watcher.refresh_watches()
+        self.assertFalse(self.watcher.is_running())
+        self.assertEqual(self.watcher.watched_paths(), [])
+
+        # Complete recovery transition to Downloads -> watches new root.
+        res = self.store.begin_root_recovery("Downloads")
+        self.assertTrue(res.ok)
+        self.watcher.refresh_watches()
+        self.assertTrue(self.watcher.is_running())
+        self.assertEqual(self.watcher.watched_paths(), [self.unselected])
 
         self.watcher.stop()
         self.assertFalse(self.watcher.is_running())
 
     def test_live_watchdog_create_modify_rename_delete(self):
-        self.store.add_folder("Documents")
+        self.store.configure_initial_root("Documents")
         self.watcher.start()
         self.assertTrue(self.watcher.is_running())
 

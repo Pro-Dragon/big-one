@@ -1,0 +1,260 @@
+{
+  "version": 1,
+  "description": "Synthetic 42-query golden retrieval dataset with graded relevance (2=primary, 1=secondary). Documents are referenced relative to corpus_dir.",
+  "corpus_dir": "golden_corpus",
+  "queries": [
+    {
+      "id": "ex-01",
+      "category": "exact_id",
+      "query": "PF4X9K2M",
+      "relevant": { "laptop_warranty.txt": 2 }
+    },
+    {
+      "id": "ex-02",
+      "category": "exact_id",
+      "query": "ERR-5032",
+      "relevant": { "incident_postmortem_outage.md": 2 }
+    },
+    {
+      "id": "ex-03",
+      "category": "exact_id",
+      "query": "PNR-884120",
+      "relevant": { "trip_itinerary_kerala.md": 2 }
+    },
+    {
+      "id": "ex-04",
+      "category": "exact_id",
+      "query": "WITHOUT ROWID",
+      "relevant": { "sql_notes.md": 2 }
+    },
+    {
+      "id": "ex-05",
+      "category": "exact_id",
+      "query": "Form 16",
+      "relevant": { "tax_filing_2025.txt": 2 }
+    },
+    {
+      "id": "ex-06",
+      "category": "exact_id",
+      "query": "42,800 km",
+      "relevant": { "car_service_log.txt": 2 }
+    },
+    {
+      "id": "sem-01",
+      "category": "semantic_paraphrase",
+      "query": "how do I fix worn brake pads or check when my vehicle needs servicing",
+      "relevant": { "car_service_log.txt": 2 }
+    },
+    {
+      "id": "sem-02",
+      "category": "semantic_paraphrase",
+      "query": "money saved aside for unexpected personal emergencies and monthly bills",
+      "relevant": { "budget_q4_2026.txt": 2 }
+    },
+    {
+      "id": "sem-03",
+      "category": "semantic_paraphrase",
+      "query": "undoing a bad reset or recovering deleted commits in version control",
+      "relevant": { "git_cheatsheet.md": 2 }
+    },
+    {
+      "id": "sem-04",
+      "category": "semantic_paraphrase",
+      "query": "vacation days and getting paid back for business travel receipts",
+      "relevant": { "handbook_onboarding.docx": 2 }
+    },
+    {
+      "id": "sem-05",
+      "category": "semantic_paraphrase",
+      "query": "organic spray to stop bugs eating my terrace vegetable plants",
+      "relevant": { "gardening_balcony.txt": 2 }
+    },
+    {
+      "id": "sem-06",
+      "category": "semantic_paraphrase",
+      "query": "how much advance notice to give my landlord before moving out",
+      "relevant": { "rental_lease_agreement.txt": 2 }
+    },
+    {
+      "id": "sem-07",
+      "category": "semantic_paraphrase",
+      "query": "shrinking neural network weights to save RAM on CPU",
+      "relevant": { "ml_study_guide.md": 2 }
+    },
+    {
+      "id": "sem-08",
+      "category": "semantic_paraphrase",
+      "query": "avoiding data races and locking mistakes in multithreaded systems code",
+      "relevant": { "rust_ownership_notes.md": 2 }
+    },
+    {
+      "id": "sem-09",
+      "category": "semantic_paraphrase",
+      "query": "strength training rest week and daily protein targets",
+      "relevant": { "workout_plan_strength.md": 2 }
+    },
+    {
+      "id": "sem-10",
+      "category": "semantic_paraphrase",
+      "query": "hospital pre-approval before a planned surgery",
+      "relevant": { "health_insurance_policy.md": 2 }
+    },
+    {
+      "id": "sem-11",
+      "category": "semantic_paraphrase",
+      "query": "steamed rice lentil breakfast dish and spiced tamarind stew",
+      "relevant": { "recipe_sambar_idli.txt": 2 }
+    },
+    {
+      "id": "sem-12",
+      "category": "semantic_paraphrase",
+      "query": "backwater boat trip and tea hills vacation plan",
+      "relevant": { "trip_itinerary_kerala.md": 2 }
+    },
+    {
+      "id": "hyb-01",
+      "category": "hybrid_multi",
+      "query": "sqlite wal mode lock contention vacuum",
+      "relevant": { "sql_notes.md": 2 }
+    },
+    {
+      "id": "hyb-02",
+      "category": "hybrid_multi",
+      "query": "lancedb small fragments disk bloat optimize",
+      "relevant": { "research_notes_vector_db.md": 2 }
+    },
+    {
+      "id": "hyb-03",
+      "category": "hybrid_multi",
+      "query": "lenovo battery replacement ticket claim",
+      "relevant": { "laptop_warranty.txt": 2 }
+    },
+    {
+      "id": "hyb-04",
+      "category": "hybrid_multi",
+      "query": "Section 80D medical receipts tax portal e-verify",
+      "relevant": { "tax_filing_2025.txt": 2 }
+    },
+    {
+      "id": "hyb-05",
+      "category": "hybrid_multi",
+      "query": "checkout pool exhaustion 3-second statement timeout",
+      "relevant": { "incident_postmortem_outage.md": 2 }
+    },
+    {
+      "id": "hyb-06",
+      "category": "hybrid_multi",
+      "query": "API rate limit 120 requests SLA 99.9 launch blockers",
+      "relevant": { "meeting_notes_alpha.md": 2 }
+    },
+    {
+      "id": "hyb-07",
+      "category": "hybrid_multi",
+      "query": "pyproject.toml isolated virtual environment binary wheels",
+      "relevant": { "python_packaging_guide.md": 2 }
+    },
+    {
+      "id": "hyb-08",
+      "category": "hybrid_multi",
+      "query": "WireGuard VPN hardware key MFA first week laptop",
+      "relevant": { "handbook_onboarding.docx": 2 }
+    },
+    {
+      "id": "hyb-09",
+      "category": "hybrid_multi",
+      "query": "all-MiniLM-L6-v2 384-dimensional cosine similarity",
+      "relevant": { "ml_study_guide.md": 2, "resume_dhanush_2026.md": 1 }
+    },
+    {
+      "id": "hyb-10",
+      "category": "hybrid_multi",
+      "query": "monthly rent 60000 deposit tenant plumbing",
+      "relevant": { "rental_lease_agreement.txt": 2 }
+    },
+    {
+      "id": "mul-01",
+      "category": "multi_doc",
+      "query": "database indexing performance and query optimization",
+      "relevant": { "sql_notes.md": 2, "incident_postmortem_outage.md": 1, "resume_dhanush_2026.md": 1 }
+    },
+    {
+      "id": "mul-02",
+      "category": "multi_doc",
+      "query": "reciprocal rank fusion embeddings vector search",
+      "relevant": { "research_notes_vector_db.md": 2, "ml_study_guide.md": 1, "resume_dhanush_2026.md": 1 }
+    },
+    {
+      "id": "mul-03",
+      "category": "multi_doc",
+      "query": "reimbursement invoices and medical receipts",
+      "relevant": { "health_insurance_policy.md": 2, "tax_filing_2025.txt": 1, "handbook_onboarding.docx": 1 }
+    },
+    {
+      "id": "mul-04",
+      "category": "multi_doc",
+      "query": "python backend projects packaging and tools",
+      "relevant": { "python_packaging_guide.md": 2, "resume_dhanush_2026.md": 2 }
+    },
+    {
+      "id": "mul-05",
+      "category": "multi_doc",
+      "query": "monthly expenses bills and rental payments",
+      "relevant": { "budget_q4_2026.txt": 2, "rental_lease_agreement.txt": 2 }
+    },
+    {
+      "id": "mul-06",
+      "category": "multi_doc",
+      "query": "rollback release regression testing",
+      "relevant": { "incident_postmortem_outage.md": 2, "meeting_notes_alpha.md": 1, "git_cheatsheet.md": 1 }
+    },
+    {
+      "id": "typ-01",
+      "category": "typo_noisy",
+      "query": "pyhton packging pyproject venv",
+      "relevant": { "python_packaging_guide.md": 2 }
+    },
+    {
+      "id": "typ-02",
+      "category": "typo_noisy",
+      "query": "insurnace hospital cashles claim",
+      "relevant": { "health_insurance_policy.md": 2 }
+    },
+    {
+      "id": "typ-03",
+      "category": "typo_noisy",
+      "query": "aleppy housboat munnar",
+      "relevant": { "trip_itinerary_kerala.md": 2 }
+    },
+    {
+      "id": "typ-04",
+      "category": "typo_noisy",
+      "query": "rust borowing mutx lifetime",
+      "relevant": { "rust_ownership_notes.md": 2 }
+    },
+    {
+      "id": "neg-01",
+      "category": "negative_unanswerable",
+      "query": "quantum computing qubit error correction surface code",
+      "relevant": {}
+    },
+    {
+      "id": "neg-02",
+      "category": "negative_unanswerable",
+      "query": "baking sourdough french baguette starter hydration",
+      "relevant": {}
+    },
+    {
+      "id": "neg-03",
+      "category": "negative_unanswerable",
+      "query": "kubernetes helm chart ingress tls cert-manager",
+      "relevant": {}
+    },
+    {
+      "id": "neg-04",
+      "category": "negative_unanswerable",
+      "query": "mortgage refinance interest rate florida escrow",
+      "relevant": {}
+    }
+  ]
+}
+

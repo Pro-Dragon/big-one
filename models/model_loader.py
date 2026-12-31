@@ -1,11 +1,13 @@
-from profiler import Profiler
+import logging
+import os
 
-profiler = Profiler()
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
-print(
-    "Loading the local sentence-transformer model on CPU...",
-    flush=True,
-)
+logger = logging.getLogger(__name__)
+
+# Log progress via logging (never stdout) so CLI JSON commands stay parseable.
+logger.info("Loading the local sentence-transformer model on CPU...")
 
 from sentence_transformers import SentenceTransformer
 
@@ -28,5 +30,4 @@ except OSError as exc:
         "then start the app again."
     ) from exc
 
-print("Sentence-transformer model loaded.", flush=True)
-profiler.checkpoint("After model")
+logger.info("Sentence-transformer model loaded.")

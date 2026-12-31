@@ -62,17 +62,13 @@ class TestCoalescingEventQueue(unittest.TestCase):
         self.assertIsInstance(DummyProvider(), EventProvider)
 
     def test_debounces_and_deduplicates_rapid_modifications(self):
+        # Zero ordinary fixed-time debounce: repeated MODIFY events collapse immediately
+        # into a single pending ledger entry ready for processing.
         target = str(self.docs / "report.pdf")
         self.queue.enqueue(MonitorEvent(EventType.FILE_MODIFIED, target))
-        self.clock.advance(1.0)
-        self.assertIsNone(self.queue.pop_ready())
-
-        # Second modification resets debounce timer and deduplicates case-insensitively.
         self.queue.enqueue(MonitorEvent(EventType.FILE_MODIFIED, target.lower()))
-        self.clock.advance(1.0)
-        self.assertIsNone(self.queue.pop_ready())
+        self.assertEqual(self.queue.pending_count(), 1)
 
-        self.clock.advance(0.6)
         event = self.queue.pop_ready()
         self.assertIsNotNone(event)
         assert event is not None
@@ -91,13 +87,15 @@ class TestCoalescingEventQueue(unittest.TestCase):
         self.assertEqual(e1.event_type, EventType.FILE_CREATED)
         self.queue.mark_done(e1)
 
-        # CREATE + DELETE -> dropped completely
+        # CREATE + DELETE -> preserves DELETED in desired-state ledger
         f2 = str(self.docs / "temp.txt")
         self.queue.enqueue(MonitorEvent(EventType.FILE_CREATED, f2))
         self.queue.enqueue(MonitorEvent(EventType.FILE_DELETED, f2))
-        self.assertEqual(self.queue.pending_count(), 0)
-        self.clock.advance(2.0)
-        self.assertIsNone(self.queue.pop_ready())
+        self.assertEqual(self.queue.pending_count(), 1)
+        e2 = self.queue.pop_ready()
+        assert e2 is not None
+        self.assertEqual(e2.event_type, EventType.FILE_DELETED)
+        self.queue.mark_done(e2)
 
         # DELETE + CREATE (atomic editor save) -> MODIFIED
         f3 = str(self.docs / "saved.txt")
@@ -121,17 +119,17 @@ class TestCoalescingEventQueue(unittest.TestCase):
         self.queue.mark_done(e4)
 
     def test_move_coalescing_chains_and_deletes(self):
-        # CREATE(a) + MOVE(a -> b) -> CREATE(b)
+        # CREATE(a) + MOVE(a -> b) -> linked move driving b (a stays linked DELETED)
         a = str(self.docs / "a.txt")
         b = str(self.docs / "b.txt")
         c = str(self.docs / "c.txt")
         self.queue.enqueue(MonitorEvent(EventType.FILE_CREATED, a))
         self.queue.enqueue(MonitorEvent(EventType.FILE_MOVED, a, dest_path=b))
-        self.clock.advance(2.0)
         e1 = self.queue.pop_ready()
         assert e1 is not None
-        self.assertEqual(e1.event_type, EventType.FILE_CREATED)
-        self.assertEqual(e1.path, b)
+        self.assertEqual(e1.event_type, EventType.FILE_MOVED)
+        self.assertEqual(e1.path, a)
+        self.assertEqual(e1.dest_path, b)
         self.queue.mark_done(e1)
 
         # MOVE(a -> b) + MOVE(b -> c) + MODIFY(c) -> MOVE(a -> c)
@@ -146,15 +144,18 @@ class TestCoalescingEventQueue(unittest.TestCase):
         self.assertEqual(e2.dest_path, c)
         self.queue.mark_done(e2)
 
-        # MOVE(a -> b) + DELETE(b) -> DELETE(a)
+        # MOVE(a -> b) + DELETE(b) -> unlinks a and deletes both a and b safely
         self.queue.enqueue(MonitorEvent(EventType.FILE_MOVED, a, dest_path=b))
         self.queue.enqueue(MonitorEvent(EventType.FILE_DELETED, b))
-        self.clock.advance(2.0)
-        e3 = self.queue.pop_ready()
-        assert e3 is not None
-        self.assertEqual(e3.event_type, EventType.FILE_DELETED)
-        self.assertEqual(e3.path, a)
-        self.queue.mark_done(e3)
+        popped_del = []
+        while True:
+            ev = self.queue.pop_ready()
+            if ev is None:
+                break
+            popped_del.append(ev)
+            self.queue.mark_done(ev)
+        self.assertIn((EventType.FILE_DELETED, a), {(e.event_type, e.path) for e in popped_del})
+        self.assertIn((EventType.FILE_DELETED, b), {(e.event_type, e.path) for e in popped_del})
 
     def test_directory_events_and_reconcile_deduplication(self):
         doc_file = str(self.work / "inside.txt")
@@ -167,13 +168,11 @@ class TestCoalescingEventQueue(unittest.TestCase):
         self.queue.enqueue(
             MonitorEvent(EventType.FILE_MOVED, outside_src, dest_path=moved_into_docs)
         )
-        # Deleting Documents must drop doc_file, convert moved_into_docs -> DELETE(outside_src),
-        # and leave DocumentsBackup/keep.txt intact.
+        # Deleting Documents must enqueue DIR_DELETED(Documents) and leave DocumentsBackup/keep.txt intact.
         self.queue.enqueue(
             MonitorEvent(EventType.DIR_DELETED, str(self.docs), is_directory=True)
         )
 
-        self.clock.advance(2.0)
         popped = []
         while True:
             ev = self.queue.pop_ready()
@@ -185,8 +184,7 @@ class TestCoalescingEventQueue(unittest.TestCase):
         summary = {(ev.event_type, ev.path) for ev in popped}
         self.assertIn((EventType.DIR_DELETED, str(self.docs)), summary)
         self.assertIn((EventType.FILE_MODIFIED, backup_file), summary)
-        self.assertIn((EventType.FILE_DELETED, outside_src), summary)
-        self.assertNotIn((EventType.FILE_CREATED, doc_file), summary)
+        self.assertIn((EventType.FILE_MOVED, outside_src), summary)
 
         # RECONCILE_DIR collapses child into parent, and RECONCILE_FULL subsumes all.
         self.queue.enqueue(

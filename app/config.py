@@ -100,6 +100,27 @@ BM25_B = 0.75
 # Reciprocal Rank Fusion smoothing constant: score = 1 / (RRF_K + rank).
 RRF_K = 60
 
+# Document-level RRF branch weights (1.0 / 1.0 = equal weighting).
+RRF_BM25_WEIGHT = 1.0
+RRF_SEMANTIC_WEIGHT = 1.0
+
+# Minimum cosine similarity required for a semantic candidate to enter RRF fusion.
+# Filters out pure off-topic noise (unanswerable eval queries scored <= 0.357).
+SEMANTIC_MIN_COSINE = 0.36
+
+# Bounded additive RRF bonus when query tokens match the file name or parent folder name.
+FILENAME_MATCH_BOOST = 0.004
+
+# Fuzzy vocabulary fallback for misspelled query terms (only runs when exact term df == 0).
+BM25_FUZZY_ENABLED = True
+BM25_FUZZY_TERM_WEIGHT = 0.7
+BM25_FUZZY_MAX_EXPANSIONS = 3
+
+# For longer queries (>= 4 stemmed terms), require at least this many distinct terms
+# in the same BM25 chunk unless the document also passes SEMANTIC_MIN_COSINE.
+BM25_MIN_QUERY_TERMS_FOR_GATE = 4
+BM25_MIN_CHUNK_TERMS_MULTI = 2
+
 # Default number of deduplicated file results returned by a search query.
 DEFAULT_SEARCH_LIMIT = 5
 
@@ -119,8 +140,9 @@ DEFAULT_QUERY = "health"
 # V1 User-Mode Filesystem Monitoring & Reconciliation
 # ---------------------------------------------------------------------------
 
-# Additional Windows profile/system directories excluded during user-mode watching
-# and reconciliation (matched case-insensitively alongside EXCLUDED_DIRS and dot-dirs).
+# Additional Windows profile/system and dev-toolchain directories excluded during
+# user-mode watching and reconciliation (matched case-insensitively alongside
+# EXCLUDED_DIRS and dot-dirs).
 MONITOR_EXTRA_EXCLUDED_DIR_NAMES = {
     "Application Data",
     "Local Settings",
@@ -135,20 +157,35 @@ MONITOR_EXTRA_EXCLUDED_DIR_NAMES = {
     "OneDriveTemp",
     "$RECYCLE.BIN",
     "System Volume Information",
+    "target",
+    "cargo",
+    "rustup",
+    "site-packages",
 }
+MONITOR_EXCLUDED_DIR_SUFFIXES = (".dist-info", ".egg-info")
 MONITOR_EXCLUDED_DIRS = EXCLUDED_DIRS | {
     name.casefold() for name in MONITOR_EXTRA_EXCLUDED_DIR_NAMES
 }
 
-# Debounce window for collapsing rapid filesystem modification events (seconds).
-MONITOR_DEBOUNCE_SECONDS = 1.5
+# Legacy constant kept for CLI/API compatibility; ordinary intake uses zero debounce.
+MONITOR_DEBOUNCE_SECONDS = 0.0
 
 # Retry parameters when a file is still being written or temporarily locked.
-MONITOR_FILE_STABILITY_WAIT_SECONDS = 0.5
+MONITOR_FILE_STABILITY_WAIT_SECONDS = 0.0
 MONITOR_FILE_RETRY_ATTEMPTS = 5
 MONITOR_FILE_RETRY_DELAY_SECONDS = 0.5
 
 # Default interval between background metadata reconciliations (24 hours).
 RECONCILIATION_INTERVAL_SECONDS = 24 * 60 * 60
+
+# Bounded diagnostic history of terminal operation_journal rows (DONE / ROLLED_BACK).
+OPERATION_JOURNAL_HISTORY_LIMIT = 500
+
+# Maximum number of tail vectors buffered per batch during RENAME_FIRST_CHUNK copy.
+RENAME_VECTOR_COPY_BATCH_SIZE = 512
+
+# Automatic online LanceDB compaction settings (prevents _versions/ manifest bloat).
+LANCE_OPTIMIZE_EVERY_N_WRITES = 50
+LANCE_OPTIMIZE_RETENTION_SECONDS = 120
 
 

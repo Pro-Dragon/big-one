@@ -1,0 +1,3 @@
+# Vector Database Indexing and Compaction Notes
+Embedded LanceDB stores dense vectors alongside scalar columns in Apache Arrow `.lance` fragments. Incremental per-document inserts create many tiny fragments and accumulate historical `_versions/` manifest snapshots, increasing disk footprint and degrading brute-force scan latency.
+Calling `table.optimize(cleanup_older_than=...)` compacts fragments into fewer large files and prunes obsolete manifests. Above 50k to 100k chunks, build an ANN index (IVF-PQ or HNSW) to keep nearest-neighbor search sub-50 ms. When combining keyword and dense lists, Reciprocal Rank Fusion with smoothing constant k=60 avoids fragile raw score normalization.
