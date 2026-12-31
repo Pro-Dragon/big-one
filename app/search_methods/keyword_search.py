@@ -1,6 +1,7 @@
 from collections import Counter
 import math
 from pathlib import Path
+import re
 import sqlite3
 import string
 import unicodedata
@@ -346,6 +347,85 @@ class Bm25Search:
                 matches.append((dist, abs(len(cand) - len(term)), cand))
         matches.sort()
         return [cand for _d, _ld, cand in matches[:BM25_FUZZY_MAX_EXPANSIONS]]
+
+    def fuzzy_rewrite_query(
+        self,
+        query: str,
+        *,
+        searchable_generation: int | None | object = _UNSET_GENERATION,
+    ) -> str:
+        """Replace zero-df query tokens (len >= 4) with their closest ASCII fuzzy term.
+
+        Returns the original ``query`` unchanged when every token already exists
+        in the index (or no close ASCII match is found), so normal exact queries
+        incur no extra embedding call.
+        """
+        raw_words = re.findall(r"[A-Za-z0-9]+", str(query))
+        if not raw_words or self.conn is None:
+            return query
+
+        target_search_gen: int | None
+        if searchable_generation is _UNSET_GENERATION:
+            eligibility = resolve_search_eligibility(self.conn)
+            target_search_gen = (
+                eligibility.searchable_generation if eligibility.enforced else None
+            )
+        else:
+            target_search_gen = searchable_generation  # type: ignore[assignment]
+
+        gen_col = (
+            resolve_doc_generation_column(self.conn)
+            if target_search_gen is not None
+            else "search_generation"
+        )
+        if target_search_gen is not None:
+            doc_info_row = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'doc_info'"
+            ).fetchone()
+            if doc_info_row is None:
+                return query
+
+        changed = False
+        rewritten: list[str] = []
+        for word in raw_words:
+            stems = sentence_preprocessing(word)
+            if not stems:
+                rewritten.append(word)
+                continue
+            stem = stems[0]
+            if target_search_gen is not None:
+                exists = self.conn.execute(
+                    f"""
+                    SELECT 1
+                    FROM bm25_postings AS p
+                    JOIN bm25_chunk_stats AS s ON p.chunk_id = s.chunk_id
+                    JOIN doc_info AS di ON s.document_id = di.id
+                    WHERE p.term = ? AND di.{gen_col} = ?
+                    LIMIT 1
+                    """,
+                    (stem, int(target_search_gen)),
+                ).fetchone()
+            else:
+                exists = self.conn.execute(
+                    "SELECT 1 FROM bm25_postings WHERE term = ? LIMIT 1",
+                    (stem,),
+                ).fetchone()
+            if exists is None and len(stem) >= 4:
+                alts = [
+                    cand
+                    for cand in self._fuzzy_expand_term(
+                        stem,
+                        target_search_gen=target_search_gen,
+                        gen_col=gen_col,
+                    )
+                    if cand.isascii()
+                ]
+                if alts:
+                    rewritten.append(alts[0])
+                    changed = True
+                    continue
+            rewritten.append(word)
+        return " ".join(rewritten) if changed else query
 
     def bm25_search_with_coverage(
         self,

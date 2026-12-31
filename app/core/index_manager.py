@@ -13,6 +13,7 @@ import stat
 import threading
 import time
 from typing import Protocol, runtime_checkable
+import unicodedata
 import warnings
 
 from nltk.tokenize import sent_tokenize
@@ -30,10 +31,13 @@ from app.config import (
     MONITOR_FILE_RETRY_DELAY_SECONDS,
     MONITOR_FILE_STABILITY_WAIT_SECONDS,
     OPERATION_JOURNAL_HISTORY_LIMIT,
+    PDF_OCR_ENABLED,
+    PDF_OCR_MIN_CHARS,
     RENAME_VECTOR_COPY_BATCH_SIZE,
     SEARCH_DB_PATH,
     SQLITE_IN_BATCH_SIZE,
     SUPPORTED_EXTENSIONS,
+    TEXT_NFKC_NORMALIZE,
 )
 from app.core.index_builder import IndexBuild
 from app.core.search_policy import resolve_search_eligibility
@@ -1142,17 +1146,28 @@ class IndexManager:
                         except UnicodeDecodeError:
                             combined = data.decode("cp1252", errors="replace")
                     if len(sent_tokenize(prefix + combined)) >= target_sentences:
-                        return combined
+                        return (
+                            unicodedata.normalize("NFKC", combined)
+                            if TEXT_NFKC_NORMALIZE
+                            else combined
+                        )
             data = b"".join(raw_chunks)
             if is_utf16:
-                return data.decode("utf-16")
-            try:
-                return data.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                return data.decode("cp1252", errors="replace")
+                decoded = data.decode("utf-16")
+            else:
+                try:
+                    decoded = data.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    decoded = data.decode("cp1252", errors="replace")
+            return (
+                unicodedata.normalize("NFKC", decoded)
+                if TEXT_NFKC_NORMALIZE
+                else decoded
+            )
 
         if ext == ".pdf":
             from pypdf import PdfReader
+            from app.Extractor.pdf_extraction import _page_has_images, ocr_pdf_pages_windows
 
             reader = PdfReader(str(path))
             if reader.is_encrypted:
@@ -1162,12 +1177,32 @@ class IndexManager:
                 except Exception:
                     return ""
             pages: list[str] = []
-            for page in reader.pages:
-                pages.append((page.extract_text() or "") + "\n")
+            for idx, page in enumerate(reader.pages):
+                pg_text = page.extract_text() or ""
+                if (
+                    PDF_OCR_ENABLED
+                    and os.name == "nt"
+                    and len(pg_text.strip()) < PDF_OCR_MIN_CHARS
+                    and _page_has_images(page)
+                ):
+                    ocr_map = ocr_pdf_pages_windows(path, [idx])
+                    extra = ocr_map.get(idx, "")
+                    if extra:
+                        pg_text = f"{pg_text.strip()}\n{extra}".strip() if pg_text.strip() else extra
+                pages.append(pg_text + "\n")
                 combined = "".join(pages)
                 if len(sent_tokenize(prefix + combined)) >= target_sentences:
-                    return combined
-            return "".join(pages)
+                    return (
+                        unicodedata.normalize("NFKC", combined)
+                        if TEXT_NFKC_NORMALIZE
+                        else combined
+                    )
+            combined = "".join(pages)
+            return (
+                unicodedata.normalize("NFKC", combined)
+                if TEXT_NFKC_NORMALIZE
+                else combined
+            )
 
         if ext == ".docx":
             from docx import Document
@@ -1179,7 +1214,11 @@ class IndexManager:
                     paras.append(paragraph.text + "\n")
                     combined = "".join(paras)
                     if len(sent_tokenize(prefix + combined)) >= target_sentences:
-                        return combined
+                        return (
+                            unicodedata.normalize("NFKC", combined)
+                            if TEXT_NFKC_NORMALIZE
+                            else combined
+                        )
                 seen_cells: set[int] = set()
                 for table in doc.tables:
                     for row in table.rows:
@@ -1196,8 +1235,17 @@ class IndexManager:
                             paras.append(" | ".join(row_texts) + "\n")
                             combined = "".join(paras)
                             if len(sent_tokenize(prefix + combined)) >= target_sentences:
-                                return combined
-            return "".join(paras)
+                                return (
+                                    unicodedata.normalize("NFKC", combined)
+                                    if TEXT_NFKC_NORMALIZE
+                                    else combined
+                                )
+            combined = "".join(paras)
+            return (
+                unicodedata.normalize("NFKC", combined)
+                if TEXT_NFKC_NORMALIZE
+                else combined
+            )
 
         return extraction(str(path))
 

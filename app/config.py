@@ -28,8 +28,19 @@ STOP_WORDS_PATH = PROJECT_ROOT / "app" / "lib" / "stop_words.txt"
 # Default root folder scanned on a full index build.
 INDEX_ROOT_DIR = Path.home()
 
-# File extensions supported by app/Extractor/extraction.py.
+# Supported file extensions supported by app/Extractor/extraction.py.
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md"}
+
+# Normalize extracted text via Unicode NFKC (folds PDF ligatures like ﬁ/ﬂ/ﬀ -> fi/fl/ff).
+TEXT_NFKC_NORMALIZE = True
+
+# Zero-dependency Windows 11 built-in offline OCR fallback for low-text PDF pages
+# that contain embedded images (e.g., scanned certificates/receipts).
+PDF_OCR_ENABLED = True
+PDF_OCR_MIN_CHARS = 200
+PDF_OCR_MAX_PAGES = 10
+PDF_OCR_RENDER_WIDTH = 1800
+PDF_OCR_TIMEOUT_SECONDS = 30
 
 # Directory names skipped during os.walk (matched case-insensitively).
 EXCLUDED_DIR_NAMES = {
@@ -104,17 +115,26 @@ RRF_K = 60
 RRF_BM25_WEIGHT = 1.0
 RRF_SEMANTIC_WEIGHT = 1.0
 
+# Separate BM25F-style RRF channel weight for CamelCase-split filename + parent folder.
+# Replaces the post-hoc top-50 FILENAME_MATCH_BOOST so filename matches can enter
+# the candidate pool directly with proper IDF weighting and stemming.
+RRF_FIELD_WEIGHT = 1.0
+
 # Minimum cosine similarity required for a semantic candidate to enter RRF fusion.
 # Filters out pure off-topic noise (unanswerable eval queries scored <= 0.357).
 SEMANTIC_MIN_COSINE = 0.36
 
-# Bounded additive RRF bonus when query tokens match the file name or parent folder name.
-FILENAME_MATCH_BOOST = 0.004
+# Legacy additive RRF bonus (kept at 0.0 when RRF_FIELD_WEIGHT > 0 to avoid double-counting).
+FILENAME_MATCH_BOOST = 0.0
 
 # Fuzzy vocabulary fallback for misspelled query terms (only runs when exact term df == 0).
 BM25_FUZZY_ENABLED = True
 BM25_FUZZY_TERM_WEIGHT = 0.7
 BM25_FUZZY_MAX_EXPANSIONS = 3
+
+# Propagate BM25's zero-df fuzzy typo corrections into semantic search too
+# (runs an extra encode only when at least one misspelled token is corrected).
+SEMANTIC_FUZZY_REWRITE = True
 
 # For longer queries (>= 4 stemmed terms), require at least this many distinct terms
 # in the same BM25 chunk unless the document also passes SEMANTIC_MIN_COSINE.

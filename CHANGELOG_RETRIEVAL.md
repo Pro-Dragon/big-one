@@ -135,3 +135,129 @@ Re-run the comparison anytime:
 .\.venv\Scripts\python.exe -m evals.eval_retrieval
 ```
 
+---
+
+## 7. Round 3 — Realistic Laptop Eval & Tier-1 Controlled Ablations (`2026-12-31`)
+
+Created a realistic 40-query laptop file-search evaluation dataset (`evals/user_golden_dataset.json`, git-ignored — 36 positive + 4 negative queries across `filename_short`, `exact_id`, `semantic_paraphrase`, `hybrid_multi`, `typo_noisy`, `multi_doc`, and `negative_unanswerable`) against the clean `C:\Users\DHANUSH` index (`126` docs, `1,446` chunks, `94` PDFs).
+
+Every Tier-1 idea was tested **one variable at a time** against both datasets before touching production code. Ideas that hurt scores or weakened negative rejection were **discarded**.
+
+### A. Single-Variable Ablation Results (Kept vs. Rejected)
+
+| Experiment | Laptop `Hit@1` | Laptop `Rec@5` | Laptop `NDCG@5` | Laptop `Typo H@1` | Laptop `NegMax` | Synth `NDCG@5` | Decision |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Baseline RRF (post-Round 2 + Batch D) | 0.944 | 0.912 | 0.908 | 0.600 | 0.000 | 0.989 | Baseline |
+| Relative-to-top-1 score fusion (`α=0.3–0.6`) | 0.833–0.889 | 0.863–0.882 | 0.842–0.863 | 0.600 | 0.000–0.500 | 0.988–0.994 | **Rejected** — outlier BM25 compresses real hits; weak negative hits normalize to `1.0` |
+| Multi-chunk semantic bonus (`0.08–0.15`) | 0.750–0.778 | 0.896 | 0.827–0.845 | 0.600 | 0.000 | 0.988 | **Rejected** — lets large multi-page PDFs overpower 1-chunk certificates/forms |
+| Document-level multi-term gate | 0.944 | 0.912 | 0.908 | 0.600 | 0.016 | 0.989 | **Rejected** — zero positive gain, slightly weaker negative rejection |
+| **Fuzzy → Semantic query rewriting** | **0.972** | 0.912 | **0.914** | **0.800** | **0.000** | 0.989 | **Kept** — fixes misspelled queries for dense embeddings too |
+| **BM25F filename + parent-folder RRF (`1.0`)** | 0.944 | **0.922** | **0.911** | 0.600 | **0.000** | **0.994** | **Kept** — boosts multi-doc & CamelCase filenames; lets filename-only hits enter top-K |
+
+*(Key edge case caught before shipping: splitting CamelCase with `[a-z0-9][A-Z]` broke alphanumeric IDs/roll numbers; restricting the split to lowercase→uppercase `[a-z][A-Z]` splits CamelCase filenames while keeping IDs intact.)*
+
+### B. Production Code Changes (Round 3)
+
+| File | Symbol / Constant | What Changed | Why |
+|---|---|---|---|
+| `app/config.py` | `RRF_FIELD_WEIGHT = 1.0`, `SEMANTIC_FUZZY_REWRITE = True`, `FILENAME_MATCH_BOOST = 0.0` | Added two switches and set legacy post-hoc boost to `0.0` (rollback = set `RRF_FIELD_WEIGHT = 0.0`, `FILENAME_MATCH_BOOST = 0.004`, `SEMANTIC_FUZZY_REWRITE = False`). | Replace unstemmed post-hoc top-50 bonus with a proper stemmed, IDF-weighted BM25F RRF branch without double-counting. |
+| `app/search_methods/keyword_search.py` | `Bm25Search.fuzzy_rewrite_query()` | Replaces zero-`df` tokens (`len >= 4`) with their closest ASCII fuzzy term (skipping PDF ligature junk such as `ﬁ`), scoped to `searchable_generation`. Returns the original query unchanged when all tokens exist. | Propagates BM25 typo fixes to dense search with zero extra RAM and zero extra encoding on exact queries. |
+| `app/core/search_engine.py` | `_split_path_field_tokens()`, `_score_filename_bm25f()`, `_fetch_docs_by_ids()`, `SearchEngine.search()` | 1. Calls `fuzzy_rewrite_query()` when enabled; if changed, merges raw + rewritten semantic candidates by max cosine per chunk.<br>2. Scores `filename stem + parent folder` with lowercase→uppercase CamelCase splitting + Porter stemming + BM25F (`k1=1.2, b=0.5`), strictly filtered by `search_generation`.<br>3. Fuses 3 RRF branches (`BM25 body`, `Semantic`, `BM25F filename+folder`) and resolves final hits from `doc_info` so filename-only matches can enter top-K even without body hits. | Improves typo recovery, multi-doc ranking, and filename lookup while preserving `search_generation` isolation and `failed_files` behavior. |
+| `tests/test_tier1_retrieval_upgrades.py` | `TestTier1RetrievalUpgrades` | 5 focused tests covering CamelCase vs. alphanumeric IDs, `search_generation` isolation in BM25F, filename-only candidate entry, ASCII/generation-safe fuzzy rewriting, and semantic query propagation. | Guards all Round 3 invariants offline without touching live databases. |
+
+### C. Official `evals.eval_retrieval` Before → After (Round 3)
+
+**Laptop Dataset (`40` queries: `36` positive, `4` negative — live `search.db` read-only):**
+
+| Version | Hit@1 | Hit@3 | Hit@5 | Rec@3 | Rec@5 | Prec@5 | MRR@5 | NDCG@5 | Neg Max | Med / p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Baseline RRF | 0.944 | 0.972 | 1.000 | 0.870 | 0.912 | 0.300 | 0.965 | 0.908 | 0.0000 | 82.0 / 105.2 |
+| **Round 3 (`hybrid`)** | **1.000** | **1.000** | **1.000** | **0.903** | **0.937** | **0.322** | **1.000** | **0.940** | **0.0000** | **57.6 / 99.5** |
+
+Category deltas (`Hit@1 / Recall@5 / MRR@5 / NDCG@5`):
+- `typo_noisy`: `0.60 / 0.80 / 0.75 / 0.74` → **`1.00 / 0.87 / 1.00 / 0.89`**
+- `multi_doc`: `1.00 / 0.69 / 1.00 / 0.71` → **`1.00 / 0.75 / 1.00 / 0.77`**
+- `semantic_paraphrase`: `1.00 / 0.95 / 1.00 / 0.98` → **`1.00 / 1.00 / 1.00 / 1.00`**
+- `filename_short`: `1.00 / 1.00 / 1.00 / 0.97` → **`1.00 / 1.00 / 1.00 / 0.98`**
+- `exact_id`: `1.00 / 0.88 / 1.00 / 0.97` → **`1.00 / 0.88 / 1.00 / 0.97`** (preserved)
+
+**Synthetic Golden Corpus (`42` queries: `38` positive, `4` negative — isolated temp DB):**
+
+| Version | Hit@1 | Rec@3 | Rec@5 | Prec@5 | MRR@5 | NDCG@5 | Multi-doc NDCG@5 | Neg Max |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Baseline RRF | 1.000 | 0.991 | 1.000 | 0.258 | 1.000 | 0.989 | 0.932 | 0.0164 |
+| **Round 3 (`hybrid`)** | **1.000** | **0.991** | **1.000** | **0.258** | **1.000** | **0.994** | **0.962** | **0.0164** |
+
+### D. Remaining / Next Candidates (Require Re-Index — Evaluated in Round 4)
+
+1. **Token-aware chunking** — tested in Round 4 and **rejected** (`CHUNK_SIZE = 4` stayed sharper; see below).
+2. **PDF Unicode NFKC ligature folding** — tested in Round 4 and **kept**.
+3. **Section-heading / breadcrumb context** — tested in Round 4 and **rejected** (`#`/DOCX heading prefixing slightly lowered `40q` and `ligature` NDCG@5).
+
+---
+
+## 8. Round 4 — Deep Tier-2 Audit, Isolated Ablations & Windows 11 Built-in OCR (`2026-12-31`)
+
+Before editing any code, ran a read-only audit across all `126` indexed files (`94` PDFs) using the exact `all-MiniLM-L6-v2` WordPiece tokenizer:
+- **Truncation (> 256 WordPiece tokens):** `183 / 1,439` chunks (`12.7%`) across `30 / 126` docs (`23.8%`); `p50=110`, `p90=289`, `p95=430`, `max=13,509`.
+- **Unicode ligatures in live `bm25_postings`:** `11` broken terms across `5 / 94` PDFs (e.g., `ﬁ`, `ﬂ`, `ﬀ` preventing exact matches on common words like *confirm*, *certificate*, *workflow*, *file*, *staff*).
+- **Low-text image PDFs (`< 40` tokens + embedded images):** `27 / 94` PDFs (mostly certificates/badges whose text lives inside images).
+- **PDF line-break hyphens:** `6 / 94` PDFs (`25` breaks total — minor).
+- **Repeated PDF headers/footers (`>= 60%` of pages):** `3 / 94` PDFs — **skipped** (low payoff vs. risk of deleting real content).
+- **Markdown `#` headings:** `9 / 9` `.md` files; `1,316 / 1,439` chunks (`91.5%`) have `chunk_index > 0`.
+
+Expanded the git-ignored laptop eval (`evals/user_golden_dataset.json`) from `40` to **`51` queries** (`47` positive + `4` negative) by adding `3` deep-truncated queries (facts past token `256`), `3` ligature queries, and `5` OCR image-only PDF queries (text visible only inside images, absent from filenames).
+
+### A. Isolated Single-Variable Ablation Results (Temp SQLite + LanceDB — Live DB Untouched)
+
+| Variant | Chunks | `Tr>256` | DB MB | 40q H@1 / NDCG@5 | 51q H@1 / NDCG@5 | Deep ND | Lig ND | OCR H@1 / ND | Neg Max | Decision |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Baseline (Round 3) | 1,446 | 183 | 2.3 | 1.000 / 0.940 | 0.872 / 0.856 | 1.000 | 0.437 | 0.200 / 0.412 | 0.000 | Baseline |
+| **`NFKC` Unicode normalization** | 1,446 | 183 | 2.3 | **1.000 / 0.940** | 0.872 / **0.869** | 1.000 | **0.647** | 0.200 / 0.412 | **0.000** | **Kept** |
+| Token-capped chunking (`200` WP tokens, `32` overlap) | 1,356 | 0 | 2.2 | 0.944 / 0.939 | 0.830 / 0.845 | 1.000 | 0.465 | 0.200 / 0.300 | 0.000 | **Rejected** — merging small 4-sentence chunks into 200-token blocks diluted focused certs & short docs |
+| Markdown `#` / DOCX heading prefix | 1,582 | 157 | 2.3 | 0.972 / 0.934 | 0.872 / 0.848 | 1.000 | 0.395 | 0.200 / 0.412 | 0.000 | **Rejected** — regressed `40q` and `ligature` NDCG@5 |
+| **Windows 11 built-in OCR fallback** | 1,502 | 198 | 2.4 | **1.000 / 0.951** | **0.936 / 0.911** | 1.000 | 0.437 | **0.800 / 0.851** | **0.000** | **Kept** — `47` pages → `34,224` new chars in `36.2 s` (`~0.77 s/page`), zero extra deps/RAM |
+| All 4 combined | 1,531 | 0 | 2.3 | 0.972 / 0.946 | 0.894 / 0.901 | 1.000 | 0.619 | 0.400 / 0.683 | 0.000 | **Not used** — dragged down by chunking + headings |
+
+*(Note: A future follow-up worth testing later is **split-only-when-oversized** — keeping `CHUNK_SIZE = 4` for crisp short chunks and splitting only chunks exceeding `~240` WordPiece tokens — rather than merging small chunks together.)*
+
+### B. Production Code Changes (Round 4)
+
+| File | Symbol / Constant | What Changed | Why |
+|---|---|---|---|
+| `app/config.py` | `TEXT_NFKC_NORMALIZE = True`, `PDF_OCR_ENABLED = True`, `PDF_OCR_MIN_CHARS = 200`, `PDF_OCR_MAX_PAGES = 10`, `PDF_OCR_RENDER_WIDTH = 1800`, `PDF_OCR_TIMEOUT_SECONDS = 30` | Added centralized switches (1-line rollback for either feature). | Keep indexing bounded and rollback trivial. |
+| `app/Extractor/extraction.py` | `extraction()` | Applies `unicodedata.normalize("NFKC", text)` across `.pdf`, `.docx`, `.txt`, and `.md`. | Folds PDF ligatures (`ﬁ/ﬂ/ﬀ/ﬃ/ﬄ`) consistently for both BM25 and embeddings. |
+| `app/Extractor/pdf_extraction.py` | `ocr_pdf_pages_windows()`, `extract_pdf()` | Falls back to offline Windows 11 WinRT OCR (`Windows.Data.Pdf.PdfDocument` + `Windows.Media.Ocr.OcrEngine`) **only** when a PDF page has `< 200` extracted chars and embedded images (capped at `10` pages, `30 s` timeout). Passes file paths via UTF-8 JSON temp file (no string interpolation) with `CREATE_NO_WINDOW` (no console flash) and degrades gracefully on failure. | Zero pip installs, zero downloaded models, zero idle RAM, `0 ms` overhead on normal text PDFs. |
+| `app/core/index_manager.py` | `_extract_leading_text()` | Applies `NFKC` on `.txt`/`.md`/`.docx`/`.pdf` and invokes `ocr_pdf_pages_windows()` for low-text image PDF pages during `RENAME_FIRST_CHUNK` reconstruction. | Keeps rename chunk-0 reconstruction consistent with full indexing. |
+| `tests/test_tier2_nfkc_and_ocr.py` | `TestTier2NfkcAndOcr` | 5 focused tests covering NFKC folding, leading-text parity, OCR skipping on normal/imageless PDFs, page capping, and graceful fallback. | Offline verification without live DB writes. |
+
+### C. Combined Production Verification (`NFKC + Windows OCR + Round 3`, Isolated Temp DB)
+
+- **Original 40q laptop set:** `Hit@1 =` **`1.000`** | `Rec@5 =` **`0.956`** *(vs. `0.912` pre-Round-3)* | `MRR@5 =` **`1.000`** | `NDCG@5 =` **`0.951`** *(vs. `0.908` pre-Round-3)* | `Neg Max =` **`0.0000`**
+- **Full 51q laptop set:** `Hit@1 =` **`0.936`** *(vs. `0.872`)* | `Rec@5 =` **`0.943`** | `MRR@5 =` **`0.956`** | `NDCG@5 =` **`0.924`** *(vs. `0.856`)* | `Neg Max =` **`0.0000`**
+- Category highlights: `deep_truncated` `1.000 / 1.000`, `ocr_image_pdf` **`0.800 / 0.851`** *(vs. `0.200 / 0.412`)*, `ligature` `NDCG@5 =` **`0.647`** *(vs. `0.437`)*, `typo_noisy` **`1.000 / 0.950`**, `multi_doc` **`1.000 / 0.809`**.
+- **Chunks:** `1,451` | **Isolated full rebuild (including per-PDF Windows OCR):** `214.5 s`.
+- **Unit & regression tests:** `27/27 OK` (`4.247 s`).
+- **Live index note:** Live `search.db` was **not** overwritten while the background daemon holds the ownership lock. Run a clean rebuild (after **Stop Engine & Quit**) to apply `NFKC` + Windows OCR to already-indexed PDFs on disk.
+
+---
+
+## 9. Full Leave-One-Out Audit — All Changes from Rounds 1–4 (`2026-12-31`)
+
+Re-tested **every** midnight and Round 3–4 retrieval change one-at-a-time (`CURRENT_ALL_ON` minus one switch) plus the original pre-Round-1 baseline (`OLD_IDX+OLD_SEARCH`) in isolated temp indexes on both the `51`-query laptop dataset and `42`-query synthetic golden corpus.
+
+| Config | 51q H@1 / R@5 / ND@5 / NegMx | 40q H@1 / ND@5 | Synth H@1 / ND@5 / NegMn | Verdict |
+|---|---|---|---|---|
+| **`CURRENT_ALL_ON`** | **`0.936 / 0.943 / 0.924 / 0.000`** | **`1.000 / 0.951`** | **`1.000 / 0.994 / 0.0041`** | **Best overall — keep all** |
+| Minus R1 cosine gate (`0.36 → 0.0`) | `0.936 / 0.928 / 0.911 / 0.033` | `1.000 / 0.948` | `0.921 / 0.962 / 0.0318` | **Keep** (hurts both + negatives) |
+| Minus R1 doc-level RRF (`chunk_rrf`, no BM25F) | `0.830 / 0.920 / 0.872 / 0.016` | `0.861 / 0.873` | `1.000 / 0.988 / 0.0164` | **Keep** (vs. `minus_R3_bm25f`: cleaner negatives & typos) |
+| Minus R2 BM25 fuzzy fallback | `0.872 / 0.900 / 0.877 / 0.000` | `0.917 / 0.889` | `1.000 / 0.994 / 0.0041` | **Keep** (`Typo H@1: 1.00 → 0.40`) |
+| Minus R2 multi-term chunk gate (`2 → 1`) | `0.936 / 0.954 / 0.929 / 0.016` | `1.000 / 0.951` | `1.000 / 0.994 / 0.0164` | **Keep** (slight recall gain only by leaking negatives: `0.000→0.016` laptop, `4×` worse synth) |
+| Minus R3 fuzzy → semantic rewrite | `0.915 / 0.936 / 0.910 / 0.000` | `0.972 / 0.933` | `1.000 / 0.994 / 0.0041` | **Keep** (`Typo H@1: 1.00 → 0.80`) |
+| Minus R3 BM25F (`0.0`, no fn) | `0.809 / 0.908 / 0.869 / 0.000` | `0.806 / 0.861` | `1.000 / 0.988 / 0.0041` | **Keep** (biggest search-time win) |
+| Swap R3 BM25F → old `0.004` boost | `0.872 / 0.920 / 0.897 / 0.000` | `0.917 / 0.907` | `1.000 / 0.989 / 0.0041` | **Keep BM25F** (beats old boost across every metric) |
+| Minus R4 `NFKC` + Windows OCR | `0.872 / 0.881 / 0.856 / 0.000` | `1.000 / 0.940` | n/a | **Keep** (`Ocr H@1: 0.80→0.20`, `Lig ND: 0.65→0.44`) |
+| **`OLD_IDX+OLD_SEARCH` (Day 1)** | `0.702 / 0.780 / 0.733 / 0.032` | `0.833 / 0.837` | `1.000 / 0.987 / 0.0240` | **Baseline (+0.234 51q H@1 / +0.191 ND@5 gain today)** |
+
+**Conclusion:** Nothing needed to be rolled back — every active retrieval setting from Rounds 1–4 is validated against its older version.
+

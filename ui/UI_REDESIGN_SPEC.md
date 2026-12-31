@@ -176,3 +176,4 @@ Add an opening splash / transition overlay when launching the UI to gracefully c
 - **Typography & Density:** [e.g., crisp native Windows font stack, compact desktop spacing]
 - **Layout Direction:** [e.g., centered launcher-style search bar, side rail, glass cards, etc.]
 - **Opening Animation Style:** [e.g., subtle emblem pulse / line sweep / morph from splash logo into search bar while engine wakes up and warms the model]
+
