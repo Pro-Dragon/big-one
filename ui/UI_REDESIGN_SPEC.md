@@ -171,8 +171,22 @@ Add an opening splash / transition overlay when launching the UI to gracefully c
 ---
 
 ## 7. Visual Style, Colors & Startup Animation Direction
-*(Fill this in with your own design!)*
-- **Theme / Color Palette:** [e.g., light + dark tokens, accent color, surface elevation]
-- **Typography & Density:** [e.g., crisp native Windows font stack, compact desktop spacing]
-- **Layout Direction:** [e.g., centered launcher-style search bar, side rail, glass cards, etc.]
-- **Opening Animation Style:** [e.g., subtle emblem pulse / line sweep / morph from splash logo into search bar while engine wakes up and warms the model]
+
+- **Locked Visual Direction — Graphite Studio (`SpaceCanvas3D.tsx` + `spaceThemes.ts`):**
+  - Restraint-first, human-crafted dark theme inspired by Linear & Raycast — zero rainbow aurora blobs, zero neon glow.
+  - Matte zinc-black base (`#09090b`), single soft top studio key-light wash, precision `56px` hairline grid fading softly toward the edges, and ultra-subtle tactile grain. Pure CSS (zero Canvas animation loop overhead).
+  - Crisp hairline elevation (`rgba(255, 255, 255, 0.085)` borders, `rgba(255, 255, 255, 0.16)` hover, `inset 0 1px 0 rgba(255, 255, 255, 0.068)` specular rim), high-contrast off-white ink (`#f4f4f5` / `#a1a1aa` / `#71717a`), pure white primary button with dark ink (`#09090b`), and restrained semantic status dots only where meaningful (`#4ade80` active, `#fbbf24` unindexed/warning).
+  - Optional crisp Daylight Zinc light surface (`data-theme="light"`) preserved in `SettingsModal`.
+- **Unified Clean Typography:** Native Windows variable sans (`"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif`) + `"Cascadia Code"` monospace for paths, scores, telemetry, and counts. Zero external fonts or CDNs.
+- **Centered Frosted Launcher Layout & File Access:**
+  - **Dead-Center Idle Search Dock:** Keeps the matte `.command-dock` centered with an indexed/chunk count kicker pill (`"Search your files."`), transitioning smoothly upward when typing/searching.
+  - **Integrated `Scope ▾` Lens Popover:** Sleek popover inside the search dock (`All Files`, `PDF`, `Word`, `Text`, `Markdown`, `Unindexed`).
+  - **Clean Result Cards + Slide-In `FileActionDrawer`:** Single-click slides open the right-hand inspector (`Open File ↵`, `Reveal`, `Copy Path`, `Retry Indexing`); double-click opens immediately.
+  - **Top Hover-Slide Preview Navigation (`HoverPreviewNav.tsx`):** Hovering horizontally across `Search` · `Folder` · `Diagnostics` · `Settings` glides a highlight pill and directionally slides a shared preview drawer without clicking (including quick `Piston Drop` / `Glass Fan` toggle inside Settings).
+- **Locked 5-Column File-Block Morph Startup Animation (`StartupSplash.tsx`) & Bottom-Right Activity Pop-ups (`StartupActivityToast.tsx`):**
+  - **No loading box:** Five equal widely spaced columns (`30px` desktop gap) filled with matte Graphite Studio v2 document tiles (`PDF`, `DOCX`, `MD`, `TXT`, folded-corner doc SVG, subtle preview lines, filename/path footer, crisp muted extension dot).
+  - **Dual production entry animations (`entryMode`: `"piston"` | `"fan"`, persisted in `localStorage` `bigone.splashEntry.v1` and switchable in `SettingsModal` & `HoverPreviewNav`):**
+    - **Piston Drop (`"piston"`, default):** Columns launch alternately from off-screen (`±106vh`) with soft overshoot straight into cruise.
+    - **Glass Fan (`"fan"`):** Left-to-right spatial domino entrance tilting gently flat via `perspective(1250px)` + `rotateX` with subtle edge flash.
+  - **Glitch-free opposite vertical travel & smooth capsule morph (`~5.65 s` total):** Exact integer loop wrapping with zero animated `filter: blur()` on scrolling tracks; columns close gaps, condense vertically, fade inner details, and fuse pixel-for-pixel (with a subtle matte sheen) into the real centered `.command-dock` search bar via `targetRef.getBoundingClientRect()`. Immediately bypasses on error, setup, recovery, or `prefers-reduced-motion`.
+  - **Post-animation bottom-right pop-ups:** Once the morph completes, `StartupActivityToast` slides in from the bottom-right corner strictly when real startup reconciliation / queued catch-up / manual reconcile (`starting_up`, `live_dispatch_held`, `reconcile_active`) or local model warmup (`model_loading && !model_loaded`) is active — showing live filenames & real chunk counts when available, transitioning briefly to a `Done` checkmark, and auto-dismissing (with manual `✕` close).
