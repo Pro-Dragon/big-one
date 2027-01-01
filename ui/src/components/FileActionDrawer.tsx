@@ -3,6 +3,7 @@ import { formatBytes, formatTimestamp, type SearchHit } from "../types";
 
 interface FileActionDrawerProps {
   hit: SearchHit | null;
+  topScore?: number;
   selectedRoot?: string | null;
   onClose: () => void;
   onOpen: (path: string) => void;
@@ -36,6 +37,7 @@ function relativeDisplay(fullPath: string, root?: string | null): string {
  */
 export function FileActionDrawer({
   hit,
+  topScore = 0,
   selectedRoot,
   onClose,
   onOpen,
@@ -62,8 +64,8 @@ export function FileActionDrawer({
   const ext = (hit.extension || "").replace(/^\./, "").toUpperCase() || "FILE";
   const extClass = getExtClass(ext, isFailed);
   const scorePct =
-    !isFailed && hit.score != null
-      ? Math.max(8, Math.min(100, Math.round(hit.score * 100)))
+    !isFailed && hit.score != null && topScore > 0
+      ? Math.max(12, Math.min(100, Math.round((hit.score / topScore) * 100)))
       : 0;
 
   function handleCopy() {

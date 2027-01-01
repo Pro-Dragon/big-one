@@ -309,6 +309,7 @@ export function DiagnosticsModal({ status, onRefresh, onClose }: DiagnosticsModa
                     <th>Type</th>
                     <th>Phase</th>
                     <th>Target / Source Path</th>
+                    <th>Staged / Superseded</th>
                     <th>Gen</th>
                     <th>Updated</th>
                   </tr>
@@ -316,7 +317,7 @@ export function DiagnosticsModal({ status, onRefresh, onClose }: DiagnosticsModa
                 <tbody>
                   {journal.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="muted">
+                      <td colSpan={7} className="muted">
                         No journal entries.
                       </td>
                     </tr>
@@ -329,6 +330,13 @@ export function DiagnosticsModal({ status, onRefresh, onClose }: DiagnosticsModa
                           : phase === "ROLLED_BACK"
                             ? "warn"
                             : "info";
+                      const staged =
+                        entry.staged_doc_id != null ? `new=${entry.staged_doc_id}` : "";
+                      const superseded =
+                        entry.superseded_doc_ids && entry.superseded_doc_ids.length > 0
+                          ? `old=[${entry.superseded_doc_ids.join(",")}]`
+                          : "";
+                      const docRefs = [staged, superseded].filter(Boolean).join(" · ") || "—";
                       return (
                         <tr
                           key={String(entry.op_id ?? idx)}
@@ -340,7 +348,21 @@ export function DiagnosticsModal({ status, onRefresh, onClose }: DiagnosticsModa
                             <span className={`badge ${phaseTone}`}>{phase || "—"}</span>
                           </td>
                           <td className="mono" style={{ wordBreak: "break-all" }}>
-                            {entry.target_path || entry.source_path || ""}
+                            <div>{entry.target_path || entry.source_path || ""}</div>
+                            {entry.last_error && (
+                              <div
+                                style={{
+                                  fontSize: 11,
+                                  color: "var(--err-fg)",
+                                  marginTop: 2,
+                                }}
+                              >
+                                {entry.last_error}
+                              </div>
+                            )}
+                          </td>
+                          <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                            {docRefs}
                           </td>
                           <td className="mono">{entry.root_generation ?? ""}</td>
                           <td className="mono" style={{ whiteSpace: "nowrap" }}>

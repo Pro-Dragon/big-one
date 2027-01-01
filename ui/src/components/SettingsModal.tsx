@@ -1,33 +1,24 @@
 import { useEffect, useState } from "react";
 import { getLogonTaskEnabled, setLogonTaskEnabled } from "../api";
-import type { ThemePreference, UiSettings } from "../types";
-import type { SplashEntryMode } from "./StartupSplash";
+import type { UiSettings } from "../types";
 
 interface SettingsModalProps {
   settings: UiSettings;
   selectedRoot?: string | null;
-  splashEntry: SplashEntryMode;
-  onSplashEntryChange: (mode: SplashEntryMode) => void;
   onSave: (next: UiSettings) => void;
   onOpenRecovery: () => void;
-  onStopEngine: () => void;
   onClose: () => void;
 }
 
 export function SettingsModal({
   settings,
   selectedRoot,
-  splashEntry,
-  onSplashEntryChange,
   onSave,
   onOpenRecovery,
-  onStopEngine,
   onClose,
 }: SettingsModalProps) {
-  const [theme, setTheme] = useState<ThemePreference>(settings.theme);
   const [defaultLimit, setDefaultLimit] = useState(settings.defaultLimit);
   const [autoStartDaemon, setAutoStartDaemon] = useState(settings.autoStartDaemon);
-  const [entryMode, setEntryMode] = useState<SplashEntryMode>(splashEntry);
   const [logonTask, setLogonTask] = useState(false);
   const [initialLogon, setInitialLogon] = useState(false);
   const [logonLoaded, setLogonLoaded] = useState(false);
@@ -61,8 +52,7 @@ export function SettingsModal({
         return;
       }
     }
-    onSplashEntryChange(entryMode);
-    onSave({ theme, defaultLimit, autoStartDaemon });
+    onSave({ ...settings, defaultLimit, autoStartDaemon });
     onClose();
   }
 
@@ -71,9 +61,9 @@ export function SettingsModal({
       <div className="modal modal-sm" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div>
-            <h2>Settings</h2>
+            <h2>More Settings</h2>
             <p className="modal-subtitle">
-              Preferences are stored locally in this desktop client.
+              Theme and startup animation are quick-switched from the Settings menu above.
             </p>
           </div>
         </div>
@@ -101,31 +91,6 @@ export function SettingsModal({
           </div>
 
           <div className="setting-row bordered">
-            <span className="setting-title">Theme</span>
-            <select
-              className="bo-select"
-              value={theme}
-              onChange={(e) => setTheme(e.target.value as ThemePreference)}
-            >
-              <option value="system">System</option>
-              <option value="dark">Graphite Studio (Dark)</option>
-              <option value="light">Daylight Zinc (Light)</option>
-            </select>
-          </div>
-
-          <div className="setting-row">
-            <span className="setting-title">Startup Entry Animation</span>
-            <select
-              className="bo-select"
-              value={entryMode}
-              onChange={(e) => setEntryMode(e.target.value as SplashEntryMode)}
-            >
-              <option value="piston">Piston Drop (Off-screen whip)</option>
-              <option value="fan">Glass Fan (Spatial domino tilt)</option>
-            </select>
-          </div>
-
-          <div className="setting-row">
             <span className="setting-title">Default Search Limit</span>
             <select
               className="bo-select"
@@ -184,9 +149,6 @@ export function SettingsModal({
         </div>
 
         <div className="modal-footer">
-          <button className="danger" onClick={onStopEngine}>
-            Stop Engine &amp; Quit
-          </button>
           <span className="spacer" />
           <button onClick={onClose}>Cancel</button>
           <button className="primary" onClick={handleSave}>

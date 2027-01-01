@@ -196,6 +196,8 @@ export function StartupSplash({
   const finish = () => {
     if (completedRef.current) return;
     completedRef.current = true;
+    const shell = document.querySelector<HTMLElement>(".app-shell");
+    if (shell) shell.classList.remove("intro-hidden");
     const dock = targetRef.current;
     if (dock) {
       dock.style.opacity = "";
@@ -235,15 +237,57 @@ export function StartupSplash({
     let rafId = 0;
     let lastTs: number | null = null;
     let elapsed = 0;
+    let revealed = false;
     const scrollOffsets = COLUMNS_DATA.map((_, idx) => idx * 170);
 
-    const dock = targetRef.current;
-    if (dock) {
-      dock.style.opacity = "0";
-      dock.style.pointerEvents = "none";
-      const inner = dock.querySelector<HTMLElement>(".dock-inner");
-      if (inner) inner.style.opacity = "0";
+    const shellEl = document.querySelector<HTMLElement>(".app-shell");
+    if (shellEl) shellEl.classList.add("intro-hidden");
+    const dockEl = targetRef.current;
+    const dockInnerEl = dockEl?.querySelector<HTMLElement>(".dock-inner") ?? null;
+    if (dockEl) {
+      dockEl.style.opacity = "0";
+      dockEl.style.pointerEvents = "none";
+      if (dockInnerEl) dockInnerEl.style.opacity = "0";
     }
+
+    // Measure viewport & target dock geometry only on mount / resize (zero layout thrashing inside rAF).
+    let winW = window.innerWidth;
+    let winH = window.innerHeight;
+    let dockRect = { left: 0, top: 0, width: 720, height: 48 };
+    const measureLayout = () => {
+      winW = window.innerWidth;
+      winH = window.innerHeight;
+      const curDock = targetRef.current;
+      dockRect = curDock
+        ? curDock.getBoundingClientRect()
+        : {
+            left: Math.max(24, (winW - Math.min(720, winW - 48)) / 2),
+            top: winH * 0.48 - 24,
+            width: Math.min(720, winW - 48),
+            height: 48,
+          };
+      const narrow = winW < 720;
+      const padX = winW >= 1024 ? 30 : narrow ? 8 : 18;
+      const gapX = winW >= 1024 ? 30 : narrow ? 8 : 18;
+      const colW0 = (winW - padX * 2 - gapX * 4) / 5;
+      COLUMNS_DATA.forEach((_, i) => {
+        const colEl = colRefs.current[i];
+        if (!colEl) return;
+        colEl.style.width = `${colW0.toFixed(2)}px`;
+        colEl.style.height = `${winH.toFixed(2)}px`;
+        colEl.style.borderRadius = "0px";
+      });
+      const bridgeEl = bridgeRef.current;
+      if (bridgeEl) {
+        bridgeEl.style.width = `${dockRect.width.toFixed(2)}px`;
+        bridgeEl.style.height = `${dockRect.height.toFixed(2)}px`;
+      }
+    };
+    measureLayout();
+    window.addEventListener("resize", measureLayout);
+
+    const lastBr = COLUMNS_DATA.map(() => "0px");
+    let wasMerging = false;
 
     const tick = (ts: number) => {
       if (completedRef.current) return;
@@ -252,25 +296,17 @@ export function StartupSplash({
       lastTs = ts;
       elapsed = Math.min(TOTAL_DURATION, elapsed + dt);
 
-      const W = window.innerWidth;
-      const H = window.innerHeight;
+      const W = winW;
+      const H = winH;
       const narrow = W < 720;
       const padX = W >= 1024 ? 30 : narrow ? 8 : 18;
       const gapX = W >= 1024 ? 30 : narrow ? 8 : 18;
       const colW0 = (W - padX * 2 - gapX * 4) / 5;
       const colH0 = H;
-
-      const dockEl = targetRef.current;
-      const rect = dockEl
-        ? dockEl.getBoundingClientRect()
-        : {
-            left: Math.max(24, (W - Math.min(720, W - 48)) / 2),
-            top: H * 0.48 - 24,
-            width: Math.min(720, W - 48),
-            height: 48,
-          };
+      const rect = dockRect;
 
       const mergeRaw = clamp01((elapsed - TRAVEL_DURATION) / MERGE_DURATION);
+      const isMerging = mergeRaw > 0;
       const scrollFactor =
         mergeRaw <= 0 ? 1 : Math.pow(1 - clamp01(mergeRaw / 0.6), 2.1);
 
@@ -279,11 +315,10 @@ export function StartupSplash({
       const dockReveal = easeOutQuint(clamp01((mergeRaw - 0.74) / 0.26));
       const innerReveal = easeOutQuint(clamp01((mergeRaw - 0.76) / 0.24));
 
-      // Trigger chrome reveal cleanly once the columns begin fusing into the search bar.
-      const shell = document.querySelector<HTMLElement>(".app-shell");
-      if (shell) {
-        if (mergeRaw > 0.62) shell.classList.remove("intro-hidden");
-        else shell.classList.add("intro-hidden");
+      // Reveal background text & chrome once when the search dock has formed.
+      if (!revealed && mergeRaw >= 0.88) {
+        revealed = true;
+        if (shellEl) shellEl.classList.remove("intro-hidden");
       }
 
       COLUMNS_DATA.forEach((cfg, i) => {
@@ -333,17 +368,6 @@ export function StartupSplash({
 
         const curX = lerp(x0, x1, hEase);
         const curY = lerp(entryY, rect.top, vEase);
-        const seamPad = i < 4 ? lerp(0, 0.9, clamp01((mergeRaw - 0.48) / 0.24)) : 0;
-        const curW = lerp(colW0, sliceW, hEase) + seamPad;
-        const curH = lerp(colH0, rect.height, vEase);
-
-        const rEdge = lerp(0, 12, clamp01((mergeRaw - 0.25) / 0.45));
-        let br = "0px";
-        if (i === 0) br = `${rEdge}px 0px 0px ${rEdge}px`;
-        else if (i === 4) br = `0px ${rEdge}px ${rEdge}px 0px`;
-
-        const borderAlpha = lerp(0.08, 0, clamp01((mergeRaw - 0.44) / 0.28));
-        const bgAlpha = lerp(0.022, 0.095, clamp01((mergeRaw - 0.15) / 0.55));
         const mergeFadeOut = 1 - clamp01((mergeRaw - 0.78) / 0.2);
 
         const rotPart =
@@ -356,45 +380,65 @@ export function StartupSplash({
             : "";
 
         colEl.style.transform = `translate3d(${curX.toFixed(2)}px, ${curY.toFixed(2)}px, 0)${rotPart}${scalePart}`;
-        colEl.style.width = `${curW.toFixed(2)}px`;
-        colEl.style.height = `${curH.toFixed(2)}px`;
-        colEl.style.borderRadius = br;
-        colEl.style.borderColor = `rgba(255,255,255,${borderAlpha.toFixed(3)})`;
-        colEl.style.backgroundColor = `rgba(255,255,255,${bgAlpha.toFixed(3)})`;
         colEl.style.opacity = (entryOpacity * mergeFadeOut).toFixed(3);
+
+        // Only update box dimensions / borders during the merge phase so cruise stays pure GPU.
+        if (isMerging || wasMerging) {
+          const seamPad = i < 4 ? lerp(0, 0.9, clamp01((mergeRaw - 0.48) / 0.24)) : 0;
+          const curW = lerp(colW0, sliceW, hEase) + seamPad;
+          const curH = lerp(colH0, rect.height, vEase);
+          colEl.style.width = `${curW.toFixed(2)}px`;
+          colEl.style.height = `${curH.toFixed(2)}px`;
+
+          const rEdge = lerp(0, 12, clamp01((mergeRaw - 0.25) / 0.45));
+          let br = "0px";
+          if (i === 0) br = `${rEdge.toFixed(1)}px 0px 0px ${rEdge.toFixed(1)}px`;
+          else if (i === 4) br = `0px ${rEdge.toFixed(1)}px ${rEdge.toFixed(1)}px 0px`;
+          if (br !== lastBr[i]) {
+            colEl.style.borderRadius = br;
+            lastBr[i] = br;
+          }
+
+          const borderAlpha = lerp(0.08, 0, clamp01((mergeRaw - 0.44) / 0.28));
+          const bgAlpha = lerp(0.022, 0.095, clamp01((mergeRaw - 0.15) / 0.55));
+          colEl.style.borderColor = `rgba(255,255,255,${borderAlpha.toFixed(3)})`;
+          colEl.style.backgroundColor = `rgba(255,255,255,${bgAlpha.toFixed(3)})`;
+          fadeEl.style.opacity = (1 - clamp01(localRaw / 0.5)).toFixed(3);
+        }
 
         const fTop = flashTopRefs.current[i];
         const fBot = flashBotRefs.current[i];
         if (fTop) fTop.style.opacity = flashAlpha.toFixed(3);
         if (fBot) fBot.style.opacity = flashAlpha.toFixed(3);
 
-        fadeEl.style.opacity = (1 - clamp01(localRaw / 0.5)).toFixed(3);
-
         // Exact integer modulo wrap — zero subpixel jump or blur-animation glitching.
         const setH = getSetHeight(cfg.files, narrow);
         const mod = ((scrollOffsets[i] % setH) + setH) % setH;
         const yTrack = cfg.dir < 0 ? -mod : mod - setH;
-        const contentFade = 1 - easeInOutCubic(clamp01((mergeRaw - 0.14) / 0.44));
-        const contentScale = lerp(1, 0.91, vEase);
+        const contentFade = isMerging
+          ? 1 - easeInOutCubic(clamp01((mergeRaw - 0.14) / 0.44))
+          : 1;
+        const contentScale = isMerging ? lerp(1, 0.91, vEase) : 1;
 
-        trackEl.style.transform = `translate3d(0, ${yTrack.toFixed(2)}px, 0) scale(${contentScale.toFixed(4)})`;
-        trackEl.style.opacity = contentFade.toFixed(3);
+        trackEl.style.transform = isMerging
+          ? `translate3d(0, ${yTrack.toFixed(2)}px, 0) scale(${contentScale.toFixed(4)})`
+          : `translate3d(0, ${yTrack.toFixed(2)}px, 0)`;
+        if (isMerging || wasMerging) {
+          trackEl.style.opacity = contentFade.toFixed(3);
+        }
       });
+      wasMerging = isMerging;
 
       const bridgeEl = bridgeRef.current;
-      if (bridgeEl) {
+      if (bridgeEl && bridgeIn > 0) {
         const bridgeScaleX = lerp(0.985, 1, easeOutExpo(bridgeIn));
         const bridgeOut = 1 - clamp01((mergeRaw - 0.84) / 0.16);
-        bridgeEl.style.left = `${rect.left.toFixed(2)}px`;
-        bridgeEl.style.top = `${rect.top.toFixed(2)}px`;
-        bridgeEl.style.width = `${rect.width.toFixed(2)}px`;
-        bridgeEl.style.height = `${rect.height.toFixed(2)}px`;
-        bridgeEl.style.transform = `scaleX(${bridgeScaleX.toFixed(4)})`;
+        bridgeEl.style.transform = `translate3d(${rect.left.toFixed(2)}px, ${rect.top.toFixed(2)}px, 0) scaleX(${bridgeScaleX.toFixed(4)})`;
         bridgeEl.style.opacity = (bridgeIn * bridgeOut).toFixed(3);
       }
 
       const sheenEl = sheenRef.current;
-      if (sheenEl) {
+      if (sheenEl && mergeRaw > 0.58) {
         const sheenT = clamp01((mergeRaw - 0.6) / 0.36);
         sheenEl.style.setProperty(
           "--sheen-x",
@@ -406,13 +450,12 @@ export function StartupSplash({
         );
       }
 
-      if (dockEl) {
+      if (dockEl && dockReveal > 0) {
         dockEl.style.opacity = dockReveal.toFixed(3);
         dockEl.style.pointerEvents = dockReveal > 0.8 ? "auto" : "none";
-        const inner = dockEl.querySelector<HTMLElement>(".dock-inner");
-        if (inner) {
-          inner.style.opacity = innerReveal.toFixed(3);
-          inner.style.transform = `scale(${lerp(0.975, 1, innerReveal).toFixed(4)})`;
+        if (dockInnerEl) {
+          dockInnerEl.style.opacity = innerReveal.toFixed(3);
+          dockInnerEl.style.transform = `scale(${lerp(0.975, 1, innerReveal).toFixed(4)})`;
         }
       }
 
@@ -426,6 +469,7 @@ export function StartupSplash({
     rafId = window.requestAnimationFrame(tick);
     return () => {
       window.cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", measureLayout);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [done, mustBypass]);

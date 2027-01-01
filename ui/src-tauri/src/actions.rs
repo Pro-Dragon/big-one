@@ -234,12 +234,7 @@ pub fn set_logon_task(project_root: &Path, enabled: bool) -> Result<(), String> 
         return Ok(());
     }
 
-    let scripts = project_root.join(".venv").join("Scripts");
-    let py = ["pythonw.exe", "python.exe"]
-        .iter()
-        .map(|n| scripts.join(n))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("python"));
+    let py = crate::daemon::resolve_python(project_root);
     let script = project_root.join("app").join("monitoring").join("background.py");
     let task_run = format!("\"{}\" \"{}\" run", py.display(), script.display());
 

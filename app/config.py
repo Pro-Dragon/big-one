@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 
@@ -5,20 +6,58 @@ from pathlib import Path
 # Paths & Storage
 # ---------------------------------------------------------------------------
 
-# Root directory of the Big-one repository.
+# Root directory of the Big-one repository (or packaged `engine/` sidecar directory).
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
+# Packaged builds place an empty `.bigone_packaged` marker in `engine/` (and/or set
+# BIGONE_PACKAGED=1) so writable user data moves out of the install directory into
+# `%LOCALAPPDATA%\Big-one\`, even when launched directly from Windows logon startup.
+IS_PACKAGED = (
+    os.environ.get("BIGONE_PACKAGED") == "1"
+    or (PROJECT_ROOT / ".bigone_packaged").is_file()
+)
+
+
+def _resolve_data_dir() -> Path:
+    explicit = os.environ.get("BIGONE_DATA_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    if IS_PACKAGED:
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "Big-one"
+        return Path.home() / "AppData" / "Local" / "Big-one"
+    return PROJECT_ROOT
+
+
+# Writable runtime data root (dev mode stays in PROJECT_ROOT; packaged uses %LOCALAPPDATA%\Big-one).
+DATA_DIR = _resolve_data_dir()
+
 # SQLite database holding document metadata (doc_info), BM25 tables, and sync checkpoint.
-SEARCH_DB_PATH = PROJECT_ROOT / "search.db"
+SEARCH_DB_PATH = DATA_DIR / "search.db"
 
 # Embedded LanceDB directory holding chunk vector embeddings.
-LANCEDB_DIR = PROJECT_ROOT / "cache" / "lancedb"
+LANCEDB_DIR = DATA_DIR / "cache" / "lancedb"
+
+# Rotating daemon log directory (used in packaged / windowless pythonw runs).
+LOG_DIR = Path(os.environ.get("BIGONE_LOG_DIR", "").strip() or (DATA_DIR / "logs"))
 
 # LanceDB table name for chunk vectors.
 LANCEDB_TABLE_NAME = "file_vectors"
 
 # Stop-word list used by BM25 tokenization/preprocessing.
 STOP_WORDS_PATH = PROJECT_ROOT / "app" / "lib" / "stop_words.txt"
+
+# Optional bundled offline assets for packaged builds (zero internet required on first run).
+_explicit_nltk = os.environ.get("BIGONE_NLTK_DATA", "").strip()
+BUNDLED_NLTK_DATA = Path(_explicit_nltk) if _explicit_nltk else (PROJECT_ROOT / "nltk_data")
+if BUNDLED_NLTK_DATA.is_dir():
+    os.environ.setdefault("NLTK_DATA", str(BUNDLED_NLTK_DATA))
+
+_explicit_model = os.environ.get("BIGONE_MODEL_DIR", "").strip()
+BUNDLED_MODEL_DIR = (
+    Path(_explicit_model) if _explicit_model else (PROJECT_ROOT / "models" / "all-MiniLM-L6-v2")
+)
 
 
 # ---------------------------------------------------------------------------

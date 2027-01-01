@@ -84,7 +84,7 @@ export function StatusBar({
         {curFile}
       </span>
 
-      <span className="status-world mono">Graphite Studio</span>
+      <span className="status-world mono">v0.1.0-beta.1</span>
 
       {failed > 0 && (
         <button className="link-btn warn-link" onClick={onFailedClick}>

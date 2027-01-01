@@ -16,6 +16,7 @@ search.db-wal
 search.db.monitor.lock
 test_state.db
 cache/
+logs/
 
 # Local private eval datasets & outputs referencing personal drive paths
 evals/user_golden_dataset.json
@@ -25,3 +26,6 @@ evals/user_golden_results*.json
 ui/node_modules/
 ui/dist/
 ui/src-tauri/target/
+
+# Release staging bundles & installers
+dist_release/

@@ -2,6 +2,7 @@ import type { SearchHit } from "../types";
 
 interface ResultCardProps {
   hit: SearchHit;
+  topScore?: number;
   index?: number;
   selected?: boolean;
   selectedRoot?: string | null;
@@ -38,6 +39,7 @@ function getExtClass(ext: string, isFailed: boolean): string {
  */
 export function ResultCard({
   hit,
+  topScore = 0,
   index = 0,
   selected = false,
   selectedRoot,
@@ -48,8 +50,8 @@ export function ResultCard({
   const ext = (hit.extension || "").replace(/^\./, "").toUpperCase() || "FILE";
   const extClass = getExtClass(ext, isFailed);
   const scorePct =
-    !isFailed && hit.score != null
-      ? Math.max(10, Math.min(100, Math.round(hit.score * 100)))
+    !isFailed && hit.score != null && topScore > 0
+      ? Math.max(12, Math.min(100, Math.round((hit.score / topScore) * 100)))
       : 0;
 
   return (
@@ -59,12 +61,12 @@ export function ResultCard({
       style={{ ["--stagger" as string]: Math.min(index, 12) }}
       onClick={() => onSelect(hit)}
       onDoubleClick={() => onOpen(hit.path)}
-      title="Click to inspect · Double-click to open"
+      title={`${hit.path}\nClick to inspect · Double-click to open`}
     >
       <div className="file-card-top">
         <span className={`ext-badge ${extClass}`}>{isFailed ? "FAIL" : ext}</span>
         {!isFailed && hit.score != null ? (
-          <span className="file-score mono">{Math.round(hit.score * 100)}%</span>
+          <span className="file-score mono">{hit.score.toFixed(4)}</span>
         ) : (
           <span className="file-score warn">Retry</span>
         )}

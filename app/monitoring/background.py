@@ -4,6 +4,7 @@ import argparse
 from dataclasses import asdict, dataclass
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import signal
@@ -20,7 +21,9 @@ if str(_REPO_ROOT) not in sys.path:
 from app.config import (  # noqa: E402
     DEFAULT_SEARCH_LIMIT,
     INDEX_ROOT_DIR,
+    IS_PACKAGED,
     LANCEDB_DIR,
+    LOG_DIR,
     MONITOR_DEBOUNCE_SECONDS,
     PROJECT_ROOT,
     RECONCILIATION_INTERVAL_SECONDS,
@@ -708,6 +711,42 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_logging(*, verbose: bool, enable_file_log: bool) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    fmt = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        logging.basicConfig(level=level, format=fmt)
+    else:
+        root_logger.setLevel(level)
+
+    should_log_file = (
+        enable_file_log
+        or IS_PACKAGED
+        or bool(os.environ.get("BIGONE_LOG_DIR", "").strip())
+        or sys.stderr is None
+    )
+    if not should_log_file:
+        return
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        log_file = (LOG_DIR / "daemon.log").resolve(strict=False)
+        for existing in root_logger.handlers:
+            if isinstance(existing, RotatingFileHandler) and Path(existing.baseFilename).resolve(strict=False) == log_file:
+                return
+        fh = RotatingFileHandler(
+            log_file,
+            maxBytes=2 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        fh.setLevel(level)
+        fh.setFormatter(logging.Formatter(fmt))
+        root_logger.addHandler(fh)
+    except OSError:
+        pass
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -717,10 +756,7 @@ def main(
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    _configure_logging(verbose=bool(args.verbose), enable_file_log=(args.command == "run"))
 
     if args.command == "run":
         if args.debounce is not None:

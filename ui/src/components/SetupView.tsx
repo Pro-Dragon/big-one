@@ -64,18 +64,7 @@ export function SetupView({ pendingMigrationRoots = [], onDone }: SetupViewProps
       <header className="setup-topbar">
         <div className="brand-group">
           <span className="brand-mark" aria-hidden="true">
-            <svg
-              width="13"
-              height="13"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.1"
-              strokeLinecap="round"
-            >
-              <circle cx="11" cy="11" r="6.5" />
-              <path d="M16 16l4 4" />
-            </svg>
+            <img src="/favicon.png" width={20} height={20} alt="" />
           </span>
           <span className="brand-title">Big-one</span>
         </div>
@@ -232,9 +221,15 @@ export function SetupView({ pendingMigrationRoots = [], onDone }: SetupViewProps
                 </>
               )}
             </button>
-            {busy && (
+            {busy ? (
               <div className="setup-status-line mono">
-                Validating folder &amp; opening local watcher…
+                This may take some time — you can close this window and Big-one will keep indexing
+                in the background.
+              </div>
+            ) : (
+              <div className="setup-status-line">
+                Initial indexing may take some time. Once started, you can close this window and it
+                will keep working in the background.
               </div>
             )}
           </div>

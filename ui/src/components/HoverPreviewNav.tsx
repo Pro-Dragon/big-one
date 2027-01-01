@@ -574,6 +574,19 @@ export function HoverPreviewNav({
                       <span className="muted">Clean crisp light surface</span>
                     </span>
                   </button>
+                  <button
+                    type="button"
+                    className={`preview-item ${theme === "system" ? "is-selected" : ""}`}
+                    onClick={() => {
+                      onSelectTheme("system");
+                      closeNow();
+                    }}
+                  >
+                    <span className="preview-copy">
+                      <strong>System</strong>
+                      <span className="muted">Match Windows light/dark</span>
+                    </span>
+                  </button>
                 </div>
 
                 <div className="preview-col">
@@ -623,8 +636,8 @@ export function HoverPreviewNav({
                     }}
                   >
                     <span className="preview-copy">
-                      <strong>All Settings…</strong>
-                      <span className="muted">Windows startup &amp; limits</span>
+                      <strong>More Settings…</strong>
+                      <span className="muted">Folder, startup &amp; limits</span>
                     </span>
                   </button>
                   <button

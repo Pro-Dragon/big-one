@@ -16,7 +16,12 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-/// Find the Big-one repository root (the folder containing `app/monitoring/`).
+/// Return true when `project_root` is a packaged `engine/` sidecar bundle.
+pub fn is_packaged_root(project_root: &Path) -> bool {
+    project_root.join(".bigone_packaged").is_file()
+}
+
+/// Find the Big-one runtime root (packaged `<exe_dir>/engine` or dev repo root).
 pub fn find_project_root() -> PathBuf {
     if let Ok(explicit) = std::env::var("BIGONE_PROJECT_ROOT") {
         let p = PathBuf::from(explicit);
@@ -25,7 +30,20 @@ pub fn find_project_root() -> PathBuf {
         }
     }
 
-    // Walk up from the executable path or current directory until we find `app/monitoring`.
+    // Prefer packaged sidecar bundled directly beside `big-one-ui.exe`.
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        let sidecar = exe_dir.join("engine");
+        if sidecar.join(".bigone_packaged").is_file()
+            && sidecar.join("app").join("monitoring").join("control_pipe.py").is_file()
+        {
+            return sidecar;
+        }
+    }
+
+    // Dev mode: walk up from cwd or exe path until we find `app/monitoring`.
     let starts = [
         std::env::current_dir().ok(),
         std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)),
@@ -41,10 +59,24 @@ pub fn find_project_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Default SQLite DB path (overridable via `BIGONE_DB_PATH` for isolated tests).
+/// Resolve the writable SQLite DB path (packaged -> `%LOCALAPPDATA%\Big-one\search.db`).
 pub fn resolve_db_path(project_root: &Path) -> PathBuf {
     if let Ok(explicit) = std::env::var("BIGONE_DB_PATH") {
-        return PathBuf::from(explicit);
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    if let Ok(data_dir) = std::env::var("BIGONE_DATA_DIR") {
+        if !data_dir.trim().is_empty() {
+            return PathBuf::from(data_dir).join("search.db");
+        }
+    }
+    if is_packaged_root(project_root) {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            if !local_app_data.trim().is_empty() {
+                return PathBuf::from(local_app_data).join("Big-one").join("search.db");
+            }
+        }
     }
     project_root.join("search.db")
 }
@@ -143,8 +175,14 @@ pub fn pipe_name_for_db(db_path: &Path) -> String {
     format!(r"\\.\pipe\BigOneControl-{hex16}")
 }
 
-/// Find `.venv\Scripts\pythonw.exe` (windowless) or fall back to `python.exe`.
-fn resolve_python(project_root: &Path) -> PathBuf {
+/// Find bundled embeddable `pythonw.exe` (packaged) or `.venv\Scripts\pythonw.exe` (dev).
+pub fn resolve_python(project_root: &Path) -> PathBuf {
+    for name in ["pythonw.exe", "python.exe"] {
+        let bundled = project_root.join(name);
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
     let scripts = project_root.join(".venv").join("Scripts");
     for name in ["pythonw.exe", "python.exe"] {
         let candidate = scripts.join(name);
@@ -165,6 +203,10 @@ pub fn spawn_detached_daemon(
     let mut cmd = Command::new(python);
     cmd.current_dir(project_root)
         .args(["-m", "app.monitoring"]);
+
+    if is_packaged_root(project_root) {
+        cmd.env("BIGONE_PACKAGED", "1");
+    }
 
     let default_db = project_root.join("search.db");
     if canonical_db_key(db_path) != canonical_db_key(&default_db) {

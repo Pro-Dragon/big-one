@@ -1,8 +1,9 @@
 [project]
 name = "big-one"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.1.0b1"
+description = "Offline, privacy-first Windows 11 hybrid file-search desktop application (BM25F + LanceDB + Windows OCR)"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.14"
 dependencies = [
     "cryptography>=49.0.0",
@@ -15,6 +16,10 @@ dependencies = [
     "watchdog>=6.0.0",
     "pywin32>=311; sys_platform == 'win32'",
     "lancedb>=0.41.0",
+]
+
+[project.optional-dependencies]
+legacy-gui = [
     "pyside6-essentials>=6.12; sys_platform == 'win32'",
 ]
 

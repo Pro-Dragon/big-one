@@ -156,6 +156,7 @@ export default function App() {
               .then((w) => {
                 if (w.ok && (w.started || w.model_loaded || w.model_loading)) {
                   warmedPidRef.current = pid;
+                  void refreshStatus();
                 }
               })
               .catch(() => {})
@@ -197,14 +198,20 @@ export default function App() {
     let exitTimer: number | null = null;
     const unlisteners: Array<() => void> = [];
 
-    const register = (promise: Promise<() => void>) => {
-      void promise.then((fn) => {
-        if (cancelled) fn();
-        else unlisteners.push(fn);
-      });
+    const register = (start: () => Promise<() => void>) => {
+      try {
+        void start()
+          .then((fn) => {
+            if (cancelled) fn();
+            else unlisteners.push(fn);
+          })
+          .catch(() => {});
+      } catch {
+        // Ignore when running outside Tauri (e.g. browser preview).
+      }
     };
 
-    register(
+    register(() =>
       onDaemonExited((reason) => {
         if (reason === "explicit_shutdown") {
           void closeGuiOnly();
@@ -214,7 +221,7 @@ export default function App() {
         exitTimer = window.setTimeout(() => void closeGuiOnly(), 1500);
       }),
     );
-    register(onTrayReconcile(() => void refreshStatus()));
+    register(() => onTrayReconcile(() => void refreshStatus()));
 
     return () => {
       cancelled = true;
@@ -242,13 +249,22 @@ export default function App() {
       .then((w) => {
         if (w.ok && (w.started || w.model_loaded || w.model_loading)) {
           warmedPidRef.current = pid;
+          void refreshStatus();
         }
       })
       .catch(() => {})
       .finally(() => {
         warmupInFlightRef.current = false;
       });
-  }, [status?.daemon_pid, status?.model_loaded, status?.model_loading, engineStopped]);
+  }, [
+    status?.daemon_pid,
+    status?.model_loaded,
+    status?.model_loading,
+    status?.ready,
+    status?.starting_up,
+    engineStopped,
+    refreshStatus,
+  ]);
 
   // Adaptive status polling: 500 ms busy / 2000 ms idle, survives minimize/hide.
   useEffect(() => {
@@ -456,7 +472,10 @@ export default function App() {
   // Global keyboard shortcuts (including Enter to open inspected file & clean Esc layering).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "f")) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === "k" || (e.key.toLowerCase() === "f" && modal === "none"))
+      ) {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
@@ -497,15 +516,21 @@ export default function App() {
     };
   }, [results]);
 
-  const { indexedHits, failedHits } = useMemo(() => {
+  const { indexedHits, failedHits, topScore } = useMemo(() => {
     const filtered = results.filter((hit) => {
       if (filter === "all") return true;
       if (filter === "failed") return Boolean(hit.is_failed);
       return !hit.is_failed && (hit.extension || "").toLowerCase() === `.${filter}`;
     });
+    const indexed = filtered.filter((h) => !h.is_failed);
+    const maxSc = indexed.reduce(
+      (max, h) => (h.score != null && h.score > max ? h.score : max),
+      0,
+    );
     return {
-      indexedHits: filtered.filter((h) => !h.is_failed),
+      indexedHits: indexed,
       failedHits: filtered.filter((h) => h.is_failed),
+      topScore: maxSc,
     };
   }, [results, filter]);
 
@@ -542,18 +567,7 @@ export default function App() {
         <header className="top-bar">
           <div className="brand-group">
             <span className="brand-mark" aria-hidden="true">
-              <svg
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.1"
-                strokeLinecap="round"
-              >
-                <circle cx="11" cy="11" r="6.5" />
-                <path d="M16 16l4 4" />
-              </svg>
+              <img src="/favicon.png" width={20} height={20} alt="" />
             </span>
             <span className="brand-title">Big-one</span>
           </div>
@@ -581,9 +595,9 @@ export default function App() {
             onStopEngine={() => void stopEngineAndQuit()}
           />
 
-          <span className="badge ok">
-            <span className="badge-dot pulse" />
-            Offline
+          <span className={`badge ${engineStopped || connectError ? "error" : "ok"}`}>
+            <span className={`badge-dot ${engineStopped || connectError ? "" : "pulse"}`} />
+            {engineStopped || connectError ? "Stopped" : "Offline"}
           </span>
         </header>
 
@@ -612,7 +626,8 @@ export default function App() {
               {!engineStopped && state === "RECOVERING_SAME_VOLUME" && (
                 <div className="banner info">
                   <span className="spacer">
-                    Same-volume recovery in progress — reusing existing vectors.
+                    Same-volume recovery in progress — reusing existing vectors. This may take some
+                    time; you can close this window and it will keep working in the background.
                   </span>
                   <button className="btn-sm" onClick={() => setModal("recovery")}>
                     Manage
@@ -621,14 +636,7 @@ export default function App() {
               )}
 
               {isIdleCenter && (
-                <div className="idle-hero reveal">
-                  <div className="hero-kicker">
-                    <span className="badge-dot" style={{ background: "var(--ok-fg)" }} />
-                    <span>
-                      {(status?.indexed_documents ?? 0).toLocaleString()} indexed ·{" "}
-                      {(status?.vector_chunks ?? 0).toLocaleString()} chunks
-                    </span>
-                  </div>
+                <div className="idle-hero">
                   <h1 className="hero-title">Search your files.</h1>
                   <p className="hero-sub">
                     {!status
@@ -796,7 +804,9 @@ export default function App() {
                     {status?.search_message ||
                       status?.message ||
                       status?.recovery_prompt ||
-                      "Search is paused during root recovery."}
+                      "Search is paused during root recovery."}{" "}
+                    This may take some time — you can close this window and it will keep working in
+                    the background.
                   </div>
                   <button className="primary" onClick={() => setModal("recovery")}>
                     Go to Recovery
@@ -823,7 +833,9 @@ export default function App() {
                   <div className="empty-title">Starting up — scanning for offline changes…</div>
                   <div className="empty-sub">
                     {status.message ||
-                      "Your search will run automatically as soon as startup finishes."}
+                      "Your search will run automatically as soon as startup finishes."}{" "}
+                    This may take some time — you can close this window and it will keep working in
+                    the background.
                   </div>
                 </div>
               ) : searchError ? (
@@ -855,6 +867,7 @@ export default function App() {
                           <ResultCard
                             key={hit.path}
                             hit={hit}
+                            topScore={topScore}
                             index={idx}
                             selected={selectedHit?.path === hit.path}
                             selectedRoot={status?.selected_root}
@@ -892,6 +905,7 @@ export default function App() {
             {selectedHit && (
               <FileActionDrawer
                 hit={selectedHit}
+                topScore={topScore}
                 selectedRoot={status?.selected_root}
                 onClose={() => setSelectedHit(null)}
                 onOpen={handleOpen}
@@ -936,11 +950,8 @@ export default function App() {
           <SettingsModal
             settings={settings}
             selectedRoot={status?.selected_root}
-            splashEntry={splashEntry}
-            onSplashEntryChange={handleSelectSplashEntry}
             onSave={saveUiSettings}
             onOpenRecovery={() => setModal("recovery")}
-            onStopEngine={() => void stopEngineAndQuit()}
             onClose={() => setModal("none")}
           />
         )}

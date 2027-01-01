@@ -214,7 +214,8 @@ export function RecoveryModal({ status, onRefresh, onClose }: RecoveryModalProps
             </div>
             <div className="muted">
               Moving on the same drive reuses existing vectors. Moving to a different drive builds a
-              new generation and pauses search until ready.
+              new generation and pauses search until ready. This may take some time — you can close
+              this window and Big-one will keep working in the background.
             </div>
             <div className="row">
               <input

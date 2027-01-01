@@ -30,9 +30,11 @@ export function StartupActivityToast({
     phase: "hidden",
     dismissed: false,
   });
+  const [modelElapsedSec, setModelElapsedSec] = useState(0);
 
   const recWasActiveRef = useRef(false);
   const modelWasActiveRef = useRef(false);
+  const modelStartRef = useRef<number | null>(null);
   const recTimerRef = useRef<number | null>(null);
   const modelTimerRef = useRef<number | null>(null);
 
@@ -80,6 +82,10 @@ export function StartupActivityToast({
     if (!visible) return;
     if (modelActive) {
       modelWasActiveRef.current = true;
+      if (modelStartRef.current == null) {
+        modelStartRef.current = Date.now();
+        setModelElapsedSec(0);
+      }
       if (modelTimerRef.current != null) {
         window.clearTimeout(modelTimerRef.current);
         modelTimerRef.current = null;
@@ -89,6 +95,7 @@ export function StartupActivityToast({
       );
     } else if (modelWasActiveRef.current) {
       modelWasActiveRef.current = false;
+      modelStartRef.current = null;
       setModelToast((prev) =>
         prev.dismissed ? prev : { phase: "done", dismissed: false },
       );
@@ -96,6 +103,19 @@ export function StartupActivityToast({
         setModelToast({ phase: "hidden", dismissed: false });
       }, 3200);
     }
+  }, [visible, modelActive]);
+
+  // Live elapsed timer while the embedding model imports and warms up.
+  useEffect(() => {
+    if (!visible || !modelActive) return;
+    const tick = () => {
+      if (modelStartRef.current != null) {
+        setModelElapsedSec(Math.max(0, Math.floor((Date.now() - modelStartRef.current) / 1000)));
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
   }, [visible, modelActive]);
 
   if (!visible || engineStopped) return null;
@@ -168,7 +188,7 @@ export function StartupActivityToast({
             <div className="toast-desc">
               {reconcileToast.phase === "done"
                 ? "Index is up to date · live watcher active"
-                : reconcileDesc}
+                : `${reconcileDesc} · May take a while — safe to close this window.`}
             </div>
             {reconcileToast.phase === "active" && chunkPct != null && (
               <div className="toast-progress">
@@ -224,13 +244,19 @@ export function StartupActivityToast({
                   : "Loading search model"}
               </span>
               <span className="toast-badge mono">
-                {modelToast.phase === "done" ? "Done" : "CPU"}
+                {modelToast.phase === "done"
+                  ? "Done"
+                  : modelElapsedSec > 0
+                    ? `CPU · ${modelElapsedSec}s`
+                    : "CPU"}
               </span>
             </div>
             <div className="toast-desc">
               {modelToast.phase === "done"
                 ? "Semantic + BM25 hybrid ranking active"
-                : "Warming all-MiniLM-L6-v2 locally — stays resident for instant search"}
+                : modelElapsedSec >= 30
+                  ? "Still loading local AI runtime (first run after updates can take 1–2 min) — stays resident once ready."
+                  : "Warming all-MiniLM-L6-v2 locally — stays resident for instant search"}
             </div>
           </div>
           <button
