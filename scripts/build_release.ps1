@@ -4,7 +4,7 @@
 # Optional: pass -EmbedZip <path> to avoid downloading embeddable Python.
 
 param(
-    [string]$PythonVersion = "3.14.0",
+    [string]$PythonVersion = "3.14.2",
     [string]$EmbedZip = ""
 )
 
