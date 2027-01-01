@@ -34,7 +34,7 @@
 
 ## Download (Beta)
 
-Download the latest Windows installer from **[GitHub Releases](https://github.com/Pro-Dragon/big-one/releases/latest)** (`Big-one_0.1.0-beta.1_x64-setup.exe`) and verify against `SHA256SUMS.txt`.
+Download **[Big-one_0.1.0-beta.1_x64-setup.exe](https://github.com/Pro-Dragon/big-one/releases/download/v0.1.0-beta.1/Big-one_0.1.0-beta.1_x64-setup.exe)** directly (~319 MB) and verify against **[SHA256SUMS.txt](https://github.com/Pro-Dragon/big-one/releases/download/v0.1.0-beta.1/SHA256SUMS.txt)** ([release notes](https://github.com/Pro-Dragon/big-one/releases/tag/v0.1.0-beta.1)).
 
 > **Windows SmartScreen note:** Early beta builds are unsigned, so Windows may display *"Windows protected your PC — Unknown publisher"*. Click **More info → Run anyway** only after verifying you downloaded it from this repository's official Releases page.
 
