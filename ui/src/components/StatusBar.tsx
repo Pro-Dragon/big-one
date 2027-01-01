@@ -33,45 +33,72 @@ interface StatusBarProps {
   onFailedClick: () => void;
 }
 
-export function StatusBar({ status, onRootClick, onFailedClick }: StatusBarProps) {
+export function StatusBar({
+  status,
+  onRootClick,
+  onFailedClick,
+}: StatusBarProps) {
   const badge = getStatusBadge(status);
   const docs = status?.indexed_documents ?? 0;
   const chunks = status?.vector_chunks ?? 0;
   const failed = status?.failed_files?.length ?? 0;
   const queued = (status?.watchdog_pending ?? 0) + (status?.reconcile_pending ?? 0);
-  const curName = status?.current_file
-    ? status.current_file.split(/[\\/]/).pop()
-    : "";
+  const curName = status?.current_file ? status.current_file.split(/[\\/]/).pop() : "";
   const chunkText =
     curName && status?.current_chunk_total != null && status.current_chunk_total > 0
       ? ` (${status.current_chunk_done ?? 0}/${status.current_chunk_total} chunks)`
       : "";
   const curFile = curName
-    ? `${curName}${chunkText}`
+    ? `Indexing: ${curName}${chunkText}`
     : status?.model_loading
       ? "Loading model…"
       : "";
 
+  const modelLabel = status?.model_loading
+    ? "Loading"
+    : status?.model_loaded
+      ? "Ready"
+      : "Cold";
+  const modelClass = status?.model_loading
+    ? "status-model-loading"
+    : status?.model_loaded
+      ? "status-model-ready"
+      : "";
+
   return (
     <footer className="status-bar">
-      <span className={`badge ${badge.tone}`}>{badge.label}</span>
-      <button className="link-btn" onClick={onRootClick} title="Folder Health & Recovery">
+      <span className={`badge ${badge.tone}`}>
+        <span className={`badge-dot ${badge.tone === "ok" ? "pulse" : ""}`} />
+        {badge.label}
+      </span>
+
+      <button
+        className="link-btn status-root mono"
+        onClick={onRootClick}
+        title={status?.selected_root || "Folder Health & Recovery"}
+      >
         {status?.selected_root || "Select folder…"}
       </button>
-      <span className="muted spacer" title={status?.current_file || ""}>
-        {curFile ? `Indexing: ${curFile}` : ""}
+
+      <span className="status-current mono spacer" title={status?.current_file || ""}>
+        {curFile}
       </span>
+
+      <span className="status-world mono">Graphite Studio</span>
+
       {failed > 0 && (
-        <button className="link-btn" onClick={onFailedClick}>
+        <button className="link-btn warn-link" onClick={onFailedClick}>
           {failed} failed
         </button>
       )}
-      <span className="muted">
-        {docs} docs · {chunks} chunks
+
+      <span className="status-metrics mono">
+        {docs.toLocaleString()} docs · {chunks.toLocaleString()} chunks
         {queued > 0 ? ` · ${queued} queued` : ""}
         {status?.daemon_pid ? ` · PID ${status.daemon_pid}` : ""}
+        {" · "}
+        <span className={modelClass}>Model: {modelLabel}</span>
       </span>
     </footer>
   );
 }
-

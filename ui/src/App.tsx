@@ -15,32 +15,52 @@ import {
   warmupModel,
 } from "./api";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
+import { FileActionDrawer } from "./components/FileActionDrawer";
+import { HoverPreviewNav } from "./components/HoverPreviewNav";
 import { RecoveryModal } from "./components/RecoveryModal";
 import { ResultCard } from "./components/ResultCard";
 import { SettingsModal } from "./components/SettingsModal";
 import { SetupView } from "./components/SetupView";
+import { SpaceCanvas3D } from "./components/SpaceCanvas3D";
+import { StartupActivityToast } from "./components/StartupActivityToast";
+import {
+  StartupSplash,
+  loadSavedSplashEntry,
+  saveSplashEntry,
+  type SplashEntryMode,
+} from "./components/StartupSplash";
 import { StatusBar } from "./components/StatusBar";
 import {
   SEARCH_DISABLED_STATES,
   type DaemonStatus,
   type FilterKey,
   type SearchHit,
+  type ThemePreference,
   type UiSettings,
 } from "./types";
 
 const SETTINGS_KEY = "bigone.settings.v1";
 const DEFAULT_SETTINGS: UiSettings = {
-  theme: "system",
+  theme: "dark",
   defaultLimit: 10,
   autoStartDaemon: true,
 };
+
+const SCOPE_OPTIONS: Array<{ key: FilterKey; label: string; dot: string }> = [
+  { key: "all", label: "All Files", dot: "#a1a1aa" },
+  { key: "pdf", label: "PDF", dot: "#f87171" },
+  { key: "docx", label: "Word", dot: "#60a5fa" },
+  { key: "txt", label: "Text", dot: "#94a3b8" },
+  { key: "md", label: "Markdown", dot: "#a78bfa" },
+  { key: "failed", label: "Unindexed", dot: "#fbbf24" },
+];
 
 function loadSettings(): UiSettings {
   try {
     const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
     if (!raw || typeof raw !== "object") return DEFAULT_SETTINGS;
     return {
-      theme: ["system", "light", "dark"].includes(raw.theme) ? raw.theme : "system",
+      theme: ["system", "light", "dark"].includes(raw.theme) ? raw.theme : "dark",
       defaultLimit: [5, 10, 20, 50].includes(raw.defaultLimit) ? raw.defaultLimit : 10,
       autoStartDaemon: typeof raw.autoStartDaemon === "boolean" ? raw.autoStartDaemon : true,
     };
@@ -58,20 +78,33 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(settings.defaultLimit);
   const [filter, setFilter] = useState<FilterKey>("all");
+  const [scopeOpen, setScopeOpen] = useState(false);
   const [results, setResults] = useState<SearchHit[]>([]);
+  const [selectedHit, setSelectedHit] = useState<SearchHit | null>(null);
   const [summary, setSummary] = useState("");
   const [searchError, setSearchError] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const [splashEntry, setSplashEntry] = useState<SplashEntryMode>(() => loadSavedSplashEntry());
+  const [introDone, setIntroDone] = useState(false);
   const [modal, setModal] = useState<"none" | "recovery" | "diagnostics" | "settings">("none");
+
+  const searchDockRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const scopeMenuRef = useRef<HTMLDivElement>(null);
   const latestSearchSeq = useRef(0);
   const debounceTimer = useRef<number | null>(null);
   const warmedPidRef = useRef<number | null>(null);
   const warmupInFlightRef = useRef(false);
+  const prevStartingUpRef = useRef<boolean>(false);
 
-  // Apply light/dark/system theme to document root.
+  const handleSelectSplashEntry = useCallback((mode: SplashEntryMode) => {
+    setSplashEntry(mode);
+    saveSplashEntry(mode);
+  }, []);
+
+  // Apply light/dark/system glass theme to document root.
   useEffect(() => {
     const apply = () => {
       const resolved =
@@ -87,6 +120,18 @@ export default function App() {
     mq.addEventListener("change", apply);
     return () => mq.removeEventListener("change", apply);
   }, [settings.theme]);
+
+  // Close scope lens popover when clicking outside.
+  useEffect(() => {
+    if (!scopeOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (scopeMenuRef.current && !scopeMenuRef.current.contains(e.target as Node)) {
+        setScopeOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [scopeOpen]);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -105,7 +150,7 @@ export default function App() {
         // Trigger non-blocking model warmup on GUI open (once per daemon PID, never unloads).
         if (typeof hello.daemon_pid === "number" && hello.model_loaded !== true) {
           const pid = hello.daemon_pid;
-          if (!warmupInFlightRef.current) {
+          if (!warmupInFlightRef.current && warmedPidRef.current !== pid) {
             warmupInFlightRef.current = true;
             void warmupModel()
               .then((w) => {
@@ -119,12 +164,15 @@ export default function App() {
               });
           }
         }
-        // Show real daemon state immediately from `hello` before `status` finishes.
         setStatus((prev) =>
           prev ?? {
             ok: true,
             ready: Boolean(hello.ready),
             starting_up: !Boolean(hello.ready),
+            model_loaded:
+              typeof hello.model_loaded === "boolean" ? hello.model_loaded : undefined,
+            model_loading:
+              typeof hello.model_loading === "boolean" ? hello.model_loading : undefined,
             daemon_pid: typeof hello.daemon_pid === "number" ? hello.daemon_pid : undefined,
             recovery_state:
               typeof hello.recovery_state === "string"
@@ -151,11 +199,8 @@ export default function App() {
 
     const register = (promise: Promise<() => void>) => {
       void promise.then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlisteners.push(fn);
-        }
+        if (cancelled) fn();
+        else unlisteners.push(fn);
       });
     };
 
@@ -169,7 +214,6 @@ export default function App() {
         exitTimer = window.setTimeout(() => void closeGuiOnly(), 1500);
       }),
     );
-    // Rust handles tray reconcile/stop_all directly; this refreshes status after reconcile.
     register(onTrayReconcile(() => void refreshStatus()));
 
     return () => {
@@ -180,7 +224,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Fallback warmup trigger for cold auto-starts where daemon `mgr` was still initializing.
+  // Fallback warmup trigger for cold auto-starts.
   useEffect(() => {
     const pid = status?.daemon_pid;
     if (
@@ -206,8 +250,7 @@ export default function App() {
       });
   }, [status?.daemon_pid, status?.model_loaded, status?.model_loading, engineStopped]);
 
-  // Adaptive status polling: 500 ms when active/starting/syncing/loading, 2000 ms when idle.
-  // Reschedules cleanly across minimize/hide and refreshes immediately on visibilitychange.
+  // Adaptive status polling: 500 ms busy / 2000 ms idle, survives minimize/hide.
   useEffect(() => {
     if (!status || engineStopped) return;
     const busy =
@@ -226,11 +269,8 @@ export default function App() {
     const schedule = () => {
       if (timer != null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        if (document.hidden) {
-          schedule();
-        } else {
-          void refreshStatus();
-        }
+        if (document.hidden) schedule();
+        else void refreshStatus();
       }, busy ? 500 : 2000);
     };
     const onVisibility = () => {
@@ -254,6 +294,7 @@ export default function App() {
         latestSearchSeq.current += 1;
         setIsSearching(false);
         setResults([]);
+        setSelectedHit(null);
         setSummary("");
         setSearchError(null);
         return;
@@ -267,6 +308,7 @@ export default function App() {
         latestSearchSeq.current += 1;
         setIsSearching(false);
         setResults([]);
+        setSelectedHit(null);
         setSearchError(null);
         setSummary("Waiting for startup scan…");
         return;
@@ -280,17 +322,21 @@ export default function App() {
       setSummary("Searching…");
       try {
         const res = await searchFiles(trimmed, searchLimit);
-        // Drop stale out-of-order responses from slower earlier queries.
         if (seq !== latestSearchSeq.current) return;
         setIsSearching(false);
         if (!res.ok) {
           const msg = res.message || res.error || "Search unavailable.";
           setResults([]);
+          setSelectedHit(null);
           setSearchError(msg);
           setSummary(msg);
           return;
         }
-        setResults(res.results ?? []);
+        const hits = res.results ?? [];
+        setResults(hits);
+        setSelectedHit((prev) =>
+          prev && hits.some((h) => h.path === prev.path) ? prev : null,
+        );
         setSearchError(null);
         setSummary("");
       } catch (err) {
@@ -298,6 +344,7 @@ export default function App() {
           const msg = String(err);
           setIsSearching(false);
           setResults([]);
+          setSelectedHit(null);
           setSearchError(msg);
           setSummary(msg);
         }
@@ -306,13 +353,14 @@ export default function App() {
     [status?.recovery_state, status?.starting_up],
   );
 
-  // 200 ms UI-only typing debounce.
+  // 200 ms typing debounce.
   useEffect(() => {
     if (debounceTimer.current != null) window.clearTimeout(debounceTimer.current);
     if (!query.trim()) {
       latestSearchSeq.current += 1;
       setIsSearching(false);
       setResults([]);
+      setSelectedHit(null);
       setSummary("");
       setSearchError(null);
       return;
@@ -325,7 +373,87 @@ export default function App() {
     };
   }, [query, limit, runSearch]);
 
-  // Global keyboard shortcuts.
+  // Auto-rerun search when `status.starting_up` flips true -> false.
+  useEffect(() => {
+    const isStarting = Boolean(status?.starting_up);
+    const wasStarting = prevStartingUpRef.current;
+    prevStartingUpRef.current = isStarting;
+    if (wasStarting && !isStarting && query.trim()) {
+      if (debounceTimer.current != null) window.clearTimeout(debounceTimer.current);
+      void runSearch(query, limit);
+    }
+  }, [status?.starting_up, query, limit, runSearch]);
+
+  const handleOpen = useCallback((p: string) => {
+    void openFile(p)
+      .then(() => setActionError(null))
+      .catch((e) => setActionError(String(e)));
+  }, []);
+
+  const handleReveal = useCallback((p: string) => {
+    void revealFile(p)
+      .then(() => setActionError(null))
+      .catch((e) => setActionError(String(e)));
+  }, []);
+
+  const handleCopy = useCallback((p: string) => {
+    void navigator.clipboard
+      .writeText(p)
+      .then(() => setActionError(null))
+      .catch((e) => setActionError(String(e)));
+  }, []);
+
+  const handleRetry = useCallback(
+    (p: string) => {
+      void retryFailed(p)
+        .then((res) => {
+          if (!res.ok) setActionError(res.message || "Could not queue retry for file.");
+          else {
+            setActionError(null);
+            void refreshStatus();
+          }
+        })
+        .catch((e) => setActionError(String(e)));
+    },
+    [refreshStatus],
+  );
+
+  const handleReconcile = useCallback(() => {
+    void triggerReconcile()
+      .then((res) => {
+        if (!res.ok) {
+          setActionError(String(res.message || res.error || "Could not start reconciliation."));
+        } else {
+          setActionError(null);
+        }
+        void refreshStatus();
+      })
+      .catch((err) => setActionError(String(err)));
+  }, [refreshStatus]);
+
+  const handleCheckHealth = useCallback(() => {
+    void checkHealth()
+      .then((res) => {
+        if (!res.ok) setActionError(String(res.message || res.error || "Health check failed."));
+        else setActionError(null);
+        void refreshStatus();
+      })
+      .catch((err) => setActionError(String(err)));
+  }, [refreshStatus]);
+
+  const handleRetryAllFailed = useCallback(() => {
+    void retryFailed()
+      .then((res) => {
+        if (!res.ok) setActionError(res.message || "Could not queue retries.");
+        else {
+          setActionError(null);
+          void refreshStatus();
+        }
+      })
+      .catch((err) => setActionError(String(err)));
+  }, [refreshStatus]);
+
+  // Global keyboard shortcuts (including Enter to open inspected file & clean Esc layering).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "f")) {
@@ -333,27 +461,47 @@ export default function App() {
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
       } else if (e.key === "Escape") {
-        if (modal !== "none") {
-          setModal("none");
-        } else if (query) {
-          setQuery("");
-        }
+        if (scopeOpen) setScopeOpen(false);
+        else if (modal !== "none") setModal("none");
+        else if (selectedHit) setSelectedHit(null);
+        else if (query) setQuery("");
+      } else if (
+        e.key === "Enter" &&
+        selectedHit &&
+        modal === "none" &&
+        document.activeElement !== searchInputRef.current
+      ) {
+        e.preventDefault();
+        handleOpen(selectedHit.path);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r") {
         e.preventDefault();
-        void triggerReconcile()
-          .then(refreshStatus)
-          .catch((err) => setActionError(String(err)));
+        handleReconcile();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modal, query, refreshStatus]);
+  }, [scopeOpen, modal, selectedHit, query, handleOpen, handleReconcile]);
+
+  const filterCounts = useMemo(() => {
+    return {
+      all: results.length,
+      pdf: results.filter((h) => !h.is_failed && (h.extension || "").toLowerCase() === ".pdf")
+        .length,
+      docx: results.filter((h) => !h.is_failed && (h.extension || "").toLowerCase() === ".docx")
+        .length,
+      txt: results.filter((h) => !h.is_failed && (h.extension || "").toLowerCase() === ".txt")
+        .length,
+      md: results.filter((h) => !h.is_failed && (h.extension || "").toLowerCase() === ".md")
+        .length,
+      failed: results.filter((h) => Boolean(h.is_failed)).length,
+    };
+  }, [results]);
 
   const { indexedHits, failedHits } = useMemo(() => {
     const filtered = results.filter((hit) => {
       if (filter === "all") return true;
       if (filter === "failed") return Boolean(hit.is_failed);
-      return (hit.extension || "").toLowerCase() === `.${filter}`;
+      return !hit.is_failed && (hit.extension || "").toLowerCase() === `.${filter}`;
     });
     return {
       indexedHits: filtered.filter((h) => !h.is_failed),
@@ -363,7 +511,10 @@ export default function App() {
 
   const state = status?.recovery_state || "UNCONFIGURED";
   const searchDisabled = SEARCH_DISABLED_STATES.has(state) || Boolean(status?.migration_required);
-  const needsSetup = Boolean(status?.migration_required) || (state === "UNCONFIGURED" && Boolean(status?.ready));
+  const needsSetup =
+    Boolean(status?.migration_required) || (state === "UNCONFIGURED" && Boolean(status?.ready));
+  const failedCount = status?.failed_files?.length ?? 0;
+  const activeScopeMeta = SCOPE_OPTIONS.find((s) => s.key === filter) || SCOPE_OPTIONS[0];
 
   function saveUiSettings(next: UiSettings) {
     setSettings(next);
@@ -371,278 +522,445 @@ export default function App() {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
   }
 
+  function handleQuickTheme(nextTheme: ThemePreference) {
+    saveUiSettings({ ...settings, theme: nextTheme });
+  }
+
+  function triggerImmediateSearch() {
+    if (debounceTimer.current != null) window.clearTimeout(debounceTimer.current);
+    void runSearch(query, limit);
+  }
+
+  const isIdleCenter =
+    !query.trim() && !connectError && !(searchDisabled && state !== "UNCONFIGURED");
+
   return (
-    <div className="app-shell">
-      <main className="main-area">
-        {engineStopped && (
-          <div className="banner error">
-            <strong>Big-one background engine stopped.</strong> Closing window…
-          </div>
-        )}
+    <>
+      <SpaceCanvas3D />
 
-        {!engineStopped && status?.starting_up && (
-          <div className="banner info">
-            {status.message || "Starting up — scanning monitored folder for offline changes…"}
-          </div>
-        )}
-
-        {!engineStopped && !status?.starting_up && status?.live_dispatch_held && (
-          <div className="banner info">
-            Catching up on startup changes… live file events are being captured safely.
-          </div>
-        )}
-
-        {!engineStopped && !status?.live_dispatch_held && status?.model_loading && (
-          <div className="banner info">
-            Loading local embedding model (all-MiniLM-L6-v2) inside the background engine…
-          </div>
-        )}
-
-        {!engineStopped && state === "TEMPORARILY_UNAVAILABLE" && (
-          <div className="banner warn">
-            <span className="spacer">
-              Folder is temporarily unavailable ({status?.last_health_reason || "access issue"}). Index
-              is preserved and search stays enabled.
+      <div className={`app-shell ${introDone ? "" : "intro-hidden"}`}>
+        <header className="top-bar">
+          <div className="brand-group">
+            <span className="brand-mark" aria-hidden="true">
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+              >
+                <circle cx="11" cy="11" r="6.5" />
+                <path d="M16 16l4 4" />
+              </svg>
             </span>
-            <button
-              onClick={() =>
-                void checkHealth()
-                  .then(refreshStatus)
-                  .catch((err) => setActionError(String(err)))
-              }
-            >
-              Re-check
-            </button>
+            <span className="brand-title">Big-one</span>
           </div>
-        )}
 
-        {!engineStopped && state === "RECOVERING_SAME_VOLUME" && (
-          <div className="banner info">
-            <span className="spacer">
-              Same-volume recovery in progress — reusing existing vectors where possible.
-            </span>
-            <button onClick={() => setModal("recovery")}>Manage</button>
-          </div>
-        )}
-
-        <div className="row">
-          <input
-            ref={searchInputRef}
-            type="search"
-            className="search-input"
-            placeholder="Search your files offline…  (Ctrl+K)"
-            value={query}
-            disabled={!status || searchDisabled || engineStopped}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                if (debounceTimer.current != null) window.clearTimeout(debounceTimer.current);
-                void runSearch(query, limit);
-              }
+          <HoverPreviewNav
+            status={status}
+            failedCount={failedCount}
+            limit={limit}
+            theme={settings.theme}
+            autoStartDaemon={settings.autoStartDaemon}
+            splashEntry={splashEntry}
+            onFocusSearch={() => {
+              searchInputRef.current?.focus();
+              searchInputRef.current?.select();
             }}
+            onSelectFilter={(nextFilter) => setFilter(nextFilter)}
+            onOpenRecovery={() => setModal("recovery")}
+            onOpenDiagnostics={() => setModal("diagnostics")}
+            onOpenSettings={() => setModal("settings")}
+            onCheckHealth={handleCheckHealth}
+            onReconcile={handleReconcile}
+            onRetryAllFailed={handleRetryAllFailed}
+            onSelectTheme={handleQuickTheme}
+            onSelectSplashEntry={handleSelectSplashEntry}
+            onStopEngine={() => void stopEngineAndQuit()}
           />
-          <select value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
-            {[5, 10, 20, 50].map((lim) => (
-              <option key={lim} value={lim}>
-                Top {lim}
-              </option>
-            ))}
-          </select>
-          <button
-            className="primary"
-            disabled={!status || searchDisabled || engineStopped}
-            onClick={() => {
-              if (debounceTimer.current != null) window.clearTimeout(debounceTimer.current);
-              void runSearch(query, limit);
-            }}
-          >
-            Search
-          </button>
-          <button onClick={() => setModal("diagnostics")} disabled={!status}>
-            Diagnostics
-          </button>
-          <button onClick={() => setModal("settings")}>Settings</button>
-        </div>
 
-        <div className="row">
-          {(["all", "pdf", "docx", "txt", "md", "failed"] as FilterKey[]).map((key) => (
-            <button
-              key={key}
-              className={`pill ${filter === key ? "active" : ""}`}
-              onClick={() => setFilter(key)}
-            >
-              {key === "all" ? "All" : key === "failed" ? "Failed Only" : key.toUpperCase()}
-            </button>
-          ))}
-          <span className="spacer" />
-          <span className="muted">
-            {isSearching
-              ? "Searching…"
-              : actionError
-                ? actionError
-                : results.length > 0
-                  ? `${indexedHits.length} indexed · ${failedHits.length} failed`
-                  : summary}
+          <span className="badge ok">
+            <span className="badge-dot pulse" />
+            Offline
           </span>
-        </div>
+        </header>
 
-        {connectError ? (
-          <div className="card empty-state">
-            <strong>Engine Not Running</strong>
-            <div className="muted">{connectError}</div>
-            <button className="primary" onClick={() => void connect(true)}>
-              Start Engine &amp; Retry
-            </button>
-          </div>
-        ) : searchDisabled && state !== "UNCONFIGURED" ? (
-          <div className="card empty-state" style={{ borderColor: "var(--err-fg)" }}>
-            <strong>Search Temporarily Disabled</strong>
-            <div className="muted">
-              {status?.search_message ||
-                status?.message ||
-                status?.recovery_prompt ||
-                "Search is paused during root recovery."}
-            </div>
-            <button className="primary" onClick={() => setModal("recovery")}>
-              Go to Recovery
-            </button>
-          </div>
-        ) : !query.trim() ? (
-          <div className="card empty-state">
-            <strong>
-              {!status
-                ? "Connecting to Big-one engine…"
-                : status.starting_up
-                  ? "Starting up Big-one engine…"
-                  : "Type to search your indexed documents"}
-            </strong>
-            <div className="muted">
-              {status?.starting_up
-                ? status.message || "Scanning your monitored folder for changes made offline…"
-                : "Local hybrid search (BM25 + semantic vectors). Your files never leave this PC."}
-            </div>
-          </div>
-        ) : status?.starting_up ? (
-          <div className="card empty-state">
-            <strong>Starting up — scanning for offline changes…</strong>
-            <div className="muted">
-              {status.message || "Your search will run automatically as soon as startup finishes."}
-            </div>
-          </div>
-        ) : searchError ? (
-          <div className="card empty-state" style={{ borderColor: "var(--err-fg)" }}>
-            <strong>Search unavailable</strong>
-            <div className="muted">{searchError}</div>
-          </div>
-        ) : indexedHits.length === 0 && failedHits.length === 0 ? (
-          <div className="card empty-state">
-            <strong>{summary === "Searching…" ? "Searching…" : "No matching files found"}</strong>
-            <div className="muted">Try different keywords or clear the active filter.</div>
-          </div>
-        ) : (
-          <div className="results-scroll">
-            {indexedHits.length > 0 && (
-              <>
-                <div className="section-header">INDEXED MATCHES ({indexedHits.length})</div>
-                {indexedHits.map((hit) => (
-                  <ResultCard
-                    key={hit.path}
-                    hit={hit}
-                    selectedRoot={status?.selected_root}
-                    onOpen={(p) =>
-                      void openFile(p)
-                        .then(() => setActionError(null))
-                        .catch((e) => setActionError(String(e)))
-                    }
-                    onReveal={(p) =>
-                      void revealFile(p)
-                        .then(() => setActionError(null))
-                        .catch((e) => setActionError(String(e)))
-                    }
-                    onCopy={(p) => void navigator.clipboard.writeText(p)}
-                    onRetry={(p) =>
-                      void retryFailed(p)
-                        .then(() => setActionError(null))
-                        .catch((e) => setActionError(String(e)))
-                    }
-                  />
-                ))}
-              </>
-            )}
-            {failedHits.length > 0 && (
-              <>
-                <div className="section-header">
-                  FAILED / UNINDEXED FILENAME MATCHES ({failedHits.length})
+        <main className={`main-area ${isIdleCenter ? "is-idle-center" : ""}`}>
+          <div className={`workspace-layout ${selectedHit ? "has-drawer" : ""}`}>
+            <div className="workspace-core">
+              {engineStopped && (
+                <div className="banner error">
+                  <strong>Big-one background engine stopped.</strong> Closing window…
                 </div>
-                {failedHits.map((hit) => (
-                  <ResultCard
-                    key={hit.path}
-                    hit={hit}
-                    selectedRoot={status?.selected_root}
-                    onOpen={(p) =>
-                      void openFile(p)
-                        .then(() => setActionError(null))
-                        .catch((e) => setActionError(String(e)))
+              )}
+
+              {!engineStopped && state === "TEMPORARILY_UNAVAILABLE" && (
+                <div className="banner warn">
+                  <span className="spacer">
+                    Folder is temporarily unavailable (
+                    {status?.last_health_reason || "access issue"}). Index preserved; search stays
+                    enabled.
+                  </span>
+                  <button className="btn-sm" onClick={handleCheckHealth}>
+                    Re-check
+                  </button>
+                </div>
+              )}
+
+              {!engineStopped && state === "RECOVERING_SAME_VOLUME" && (
+                <div className="banner info">
+                  <span className="spacer">
+                    Same-volume recovery in progress — reusing existing vectors.
+                  </span>
+                  <button className="btn-sm" onClick={() => setModal("recovery")}>
+                    Manage
+                  </button>
+                </div>
+              )}
+
+              {isIdleCenter && (
+                <div className="idle-hero reveal">
+                  <div className="hero-kicker">
+                    <span className="badge-dot" style={{ background: "var(--ok-fg)" }} />
+                    <span>
+                      {(status?.indexed_documents ?? 0).toLocaleString()} indexed ·{" "}
+                      {(status?.vector_chunks ?? 0).toLocaleString()} chunks
+                    </span>
+                  </div>
+                  <h1 className="hero-title">Search your files.</h1>
+                  <p className="hero-sub">
+                    {!status
+                      ? "Connecting to local Big-one engine…"
+                      : status.starting_up
+                        ? status.message || "Scanning your folder for offline changes…"
+                        : "Instant private hybrid search across your local folders. Nothing leaves this PC."}
+                  </p>
+                </div>
+              )}
+
+              {/* Unified Floating Command Dock with Integrated Scope Lens (NO pill row clutter!) */}
+              <div
+                ref={searchDockRef}
+                className="command-dock"
+                data-disabled={String(!status || searchDisabled || engineStopped)}
+              >
+                <div className="dock-inner">
+                <svg
+                  className="search-icon"
+                  width="19"
+                  height="19"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="M20 20l-3.6-3.6" />
+                </svg>
+
+                <input
+                  ref={searchInputRef}
+                  type="search"
+                  className="search-input"
+                  placeholder="Search documents, notes, or concepts…"
+                  value={query}
+                  disabled={!status || searchDisabled || engineStopped}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      triggerImmediateSearch();
                     }
-                    onReveal={(p) =>
-                      void revealFile(p)
-                        .then(() => setActionError(null))
-                        .catch((e) => setActionError(String(e)))
-                    }
-                    onCopy={(p) => void navigator.clipboard.writeText(p)}
-                    onRetry={(p) =>
-                      void retryFailed(p)
-                        .then(() => setActionError(null))
-                        .catch((e) => setActionError(String(e)))
-                    }
-                  />
-                ))}
-              </>
+                  }}
+                />
+
+                {/* Minimal Integrated Scope Popover Lens */}
+                <div className="scope-wrap" ref={scopeMenuRef}>
+                  <button
+                    type="button"
+                    className={`scope-trigger ${filter !== "all" ? "is-filtered" : ""}`}
+                    onClick={() => setScopeOpen((v) => !v)}
+                    aria-haspopup="menu"
+                    aria-expanded={scopeOpen}
+                    title="Filter file type"
+                  >
+                    <span
+                      className="scope-dot"
+                      style={{ background: activeScopeMeta.dot }}
+                    />
+                    <span>{activeScopeMeta.label}</span>
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      aria-hidden="true"
+                    >
+                      <path d="M4 6l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+
+                  {scopeOpen && (
+                    <div className="scope-popover glass-strong" role="menu">
+                      {SCOPE_OPTIONS.map((opt) => {
+                        const count = filterCounts[opt.key];
+                        const isActive = filter === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            role="menuitem"
+                            className={`scope-option ${isActive ? "is-active" : ""}`}
+                            onClick={() => {
+                              setFilter(opt.key);
+                              setScopeOpen(false);
+                            }}
+                          >
+                            <span
+                              className="scope-dot"
+                              style={{ background: opt.dot }}
+                            />
+                            <span className="spacer">{opt.label}</span>
+                            {results.length > 0 && (
+                              <span className="mono scope-count">{count}</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <select
+                  className="limit-select"
+                  value={limit}
+                  aria-label="Result limit"
+                  onChange={(e) => setLimit(Number(e.target.value))}
+                >
+                  {[5, 10, 20, 50].map((lim) => (
+                    <option key={lim} value={lim}>
+                      {lim}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  className="primary dock-go-btn"
+                  disabled={!status || searchDisabled || engineStopped}
+                  onClick={triggerImmediateSearch}
+                  aria-label="Run search"
+                >
+                  Go
+                </button>
+                </div>
+              </div>
+
+              {(isSearching || actionError || (results.length > 0 && !isIdleCenter) || summary) && (
+                <div className="meta-strip">
+                  <span className={`status-strip mono ${actionError ? "is-error" : ""}`}>
+                    {isSearching
+                      ? "Searching…"
+                      : actionError
+                        ? actionError
+                        : results.length > 0
+                          ? `${indexedHits.length} indexed · ${failedHits.length} unindexed`
+                          : summary}
+                  </span>
+                  {selectedHit && (
+                    <span className="subtle">
+                      Press <span className="kbd">Enter</span> to open ·{" "}
+                      <span className="kbd">Esc</span> to dismiss
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {connectError ? (
+                <div className="card empty-state reveal" style={{ borderColor: "var(--err-bd)" }}>
+                  <div className="empty-title">Engine Not Running</div>
+                  <div className="empty-sub">{connectError}</div>
+                  <button className="primary" onClick={() => void connect(true)}>
+                    Start Engine &amp; Retry
+                  </button>
+                </div>
+              ) : searchDisabled && state !== "UNCONFIGURED" ? (
+                <div className="card empty-state reveal" style={{ borderColor: "var(--err-bd)" }}>
+                  <div className="empty-title">Search Temporarily Disabled</div>
+                  <div className="empty-sub">
+                    {status?.search_message ||
+                      status?.message ||
+                      status?.recovery_prompt ||
+                      "Search is paused during root recovery."}
+                  </div>
+                  <button className="primary" onClick={() => setModal("recovery")}>
+                    Go to Recovery
+                  </button>
+                </div>
+              ) : !query.trim() ? (
+                <div className="shortcut-hints">
+                  <span>
+                    <span className="kbd">Ctrl+K</span> Focus
+                  </span>
+                  <span>
+                    <span className="kbd">Click</span> Inspect card
+                  </span>
+                  <span>
+                    <span className="kbd">Double-click</span> Open file
+                  </span>
+                  <span>
+                    <span className="kbd">Ctrl+R</span> Reconcile
+                  </span>
+                </div>
+              ) : status?.starting_up ? (
+                <div className="card empty-state reveal">
+                  <span className="spinner lg" style={{ color: "var(--accent-bright)" }} />
+                  <div className="empty-title">Starting up — scanning for offline changes…</div>
+                  <div className="empty-sub">
+                    {status.message ||
+                      "Your search will run automatically as soon as startup finishes."}
+                  </div>
+                </div>
+              ) : searchError ? (
+                <div className="card empty-state reveal" style={{ borderColor: "var(--err-bd)" }}>
+                  <div className="empty-title">Search unavailable</div>
+                  <div className="empty-sub">{searchError}</div>
+                </div>
+              ) : isSearching && results.length === 0 ? (
+                <div className="card empty-state">
+                  <span className="spinner lg" style={{ color: "var(--accent-bright)" }} />
+                  <div className="empty-title">Searching…</div>
+                </div>
+              ) : indexedHits.length === 0 && failedHits.length === 0 ? (
+                <div className="card empty-state reveal">
+                  <div className="empty-title">No matching files found</div>
+                  <div className="empty-sub">
+                    Try different keywords or switch the Scope lens back to All Files.
+                  </div>
+                </div>
+              ) : (
+                <div className="results-scroll">
+                  {indexedHits.length > 0 && (
+                    <>
+                      <div className="section-header">
+                        INDEXED · {indexedHits.length}
+                      </div>
+                      <div className="results-grid">
+                        {indexedHits.map((hit, idx) => (
+                          <ResultCard
+                            key={hit.path}
+                            hit={hit}
+                            index={idx}
+                            selected={selectedHit?.path === hit.path}
+                            selectedRoot={status?.selected_root}
+                            onSelect={setSelectedHit}
+                            onOpen={handleOpen}
+                          />
+                        ))}
+                      </div>
+                    </>
+                  )}
+                  {failedHits.length > 0 && (
+                    <>
+                      <div className="section-header warn">
+                        UNINDEXED · {failedHits.length}
+                      </div>
+                      <div className="results-grid">
+                        {failedHits.map((hit, idx) => (
+                          <ResultCard
+                            key={hit.path}
+                            hit={hit}
+                            index={indexedHits.length + idx}
+                            selected={selectedHit?.path === hit.path}
+                            selectedRoot={status?.selected_root}
+                            onSelect={setSelectedHit}
+                            onOpen={handleOpen}
+                          />
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {selectedHit && (
+              <FileActionDrawer
+                hit={selectedHit}
+                selectedRoot={status?.selected_root}
+                onClose={() => setSelectedHit(null)}
+                onOpen={handleOpen}
+                onReveal={handleReveal}
+                onCopy={handleCopy}
+                onRetry={handleRetry}
+              />
             )}
           </div>
+        </main>
+
+        <StatusBar
+          status={status}
+          onRootClick={() => setModal("recovery")}
+          onFailedClick={() => setModal("diagnostics")}
+        />
+
+        {needsSetup && (
+          <SetupView
+            pendingMigrationRoots={status?.pending_migration_roots}
+            onDone={() => void refreshStatus()}
+          />
         )}
-      </main>
 
-      <StatusBar
-        status={status}
-        onRootClick={() => setModal("recovery")}
-        onFailedClick={() => setModal("diagnostics")}
-      />
+        {modal === "recovery" && status && (
+          <RecoveryModal
+            status={status}
+            onRefresh={() => void refreshStatus()}
+            onClose={() => setModal("none")}
+          />
+        )}
 
-      {needsSetup && (
-        <SetupView
-          pendingMigrationRoots={status?.pending_migration_roots}
-          onDone={() => void refreshStatus()}
-        />
-      )}
+        {modal === "diagnostics" && status && (
+          <DiagnosticsModal
+            status={status}
+            onRefresh={() => void refreshStatus()}
+            onClose={() => setModal("none")}
+          />
+        )}
 
-      {modal === "recovery" && status && (
-        <RecoveryModal
+        {modal === "settings" && (
+          <SettingsModal
+            settings={settings}
+            selectedRoot={status?.selected_root}
+            splashEntry={splashEntry}
+            onSplashEntryChange={handleSelectSplashEntry}
+            onSave={saveUiSettings}
+            onOpenRecovery={() => setModal("recovery")}
+            onStopEngine={() => void stopEngineAndQuit()}
+            onClose={() => setModal("none")}
+          />
+        )}
+
+        <StartupActivityToast
+          visible={introDone}
           status={status}
-          onRefresh={() => void refreshStatus()}
-          onClose={() => setModal("none")}
+          engineStopped={engineStopped}
         />
-      )}
 
-      {modal === "diagnostics" && status && (
-        <DiagnosticsModal
+        <StartupSplash
           status={status}
-          onRefresh={() => void refreshStatus()}
-          onClose={() => setModal("none")}
+          connectError={connectError}
+          engineStopped={engineStopped}
+          needsSetup={needsSetup}
+          targetRef={searchDockRef}
+          entryMode={splashEntry}
+          onComplete={() => setIntroDone(true)}
         />
-      )}
-
-      {modal === "settings" && (
-        <SettingsModal
-          settings={settings}
-          selectedRoot={status?.selected_root}
-          onSave={saveUiSettings}
-          onOpenRecovery={() => setModal("recovery")}
-          onStopEngine={() => void stopEngineAndQuit()}
-          onClose={() => setModal("none")}
-        />
-      )}
-    </div>
+      </div>
+    </>
   );
 }
-

@@ -20,6 +20,16 @@ export function RecoveryModal({ status, onRefresh, onClose }: RecoveryModalProps
   const [busy, setBusy] = useState(false);
 
   const state = status.recovery_state || "UNCONFIGURED";
+  const badgeTone =
+    state === "ACTIVE"
+      ? "ok"
+      : state === "TEMPORARILY_UNAVAILABLE"
+        ? "warn"
+        : state === "RECOVERING_SAME_VOLUME" ||
+            state === "RECOVERING_CROSS_VOLUME" ||
+            state === "CLEANING_OBSOLETE"
+          ? "info"
+          : "error";
 
   async function runAction(fn: () => Promise<void>) {
     setBusy(true);
@@ -34,8 +44,12 @@ export function RecoveryModal({ status, onRefresh, onClose }: RecoveryModalProps
   }
 
   async function handleBrowse() {
-    const picked = await pickFolder("Select Replacement Folder");
-    if (picked) setNewPath(picked);
+    try {
+      const picked = await pickFolder("Select Replacement Folder");
+      if (picked) setNewPath(picked);
+    } catch (err) {
+      setFeedback({ text: String(err), isError: true });
+    }
   }
 
   async function handleRelocate() {
@@ -73,122 +87,164 @@ export function RecoveryModal({ status, onRefresh, onClose }: RecoveryModalProps
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h2>Folder Health &amp; Recovery</h2>
-
-        <div className="card">
+      <div className="modal modal-md" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
           <div>
-            <strong>State:</strong> {state.replace(/_/g, " ")}
+            <h2>Folder Health &amp; Recovery</h2>
+            <p className="modal-subtitle">
+              Manage your single monitored root safely with generation isolation.
+            </p>
           </div>
-          {status.recovery_prompt && (
-            <div className="muted" style={{ marginTop: 4 }}>
-              {status.recovery_prompt}
-            </div>
-          )}
-          {status.search_message && state !== "ACTIVE" && (
-            <div className="muted" style={{ marginTop: 4 }}>
-              {status.search_message}
-            </div>
-          )}
-          <div className="muted" style={{ marginTop: 6 }}>
-            Current root: {status.selected_root || "None"} · Previous: {status.previous_root || "None"} ·
-            Generation: {status.root_generation ?? 0} (searchable: {status.searchable_generation ?? 0})
-          </div>
+          <span className={`badge ${badgeTone}`}>{state.replace(/_/g, " ")}</span>
         </div>
 
-        <div className="row">
-          {(state === "ACTIVE" || state === "TEMPORARILY_UNAVAILABLE") && (
-            <button
-              disabled={busy}
-              onClick={() =>
-                runAction(async () => {
-                  const res = await checkHealth();
-                  setFeedback({
-                    text: res.ok
-                      ? `Health checked — state is ${String(res.recovery_state ?? state)}.`
-                      : String(res.message || res.error || "Health check failed."),
-                    isError: !res.ok,
-                  });
-                })
-              }
-            >
-              Re-check Now
-            </button>
-          )}
-          {state === "CLEANING_OBSOLETE" && (
-            <button
-              disabled={busy}
-              onClick={() =>
-                runAction(async () => {
-                  const res = await retryCleanup();
-                  setFeedback({
-                    text: res.ok
-                      ? "Cleanup completed."
-                      : "Cleanup still has pending records; retry shortly.",
-                    isError: !res.ok,
-                  });
-                })
-              }
-            >
-              Retry Cleanup
-            </button>
-          )}
-          {(state === "RECOVERING_SAME_VOLUME" || state === "RECOVERING_CROSS_VOLUME") && (
-            <button
-              className="danger"
-              disabled={busy}
-              onClick={() => {
-                if (
-                  window.confirm(
-                    "Cancel recovery? Partial cross-volume rows will be removed and your original index preserved.",
-                  )
-                ) {
-                  void runAction(async () => {
-                    const res = await cancelRecovery("user_cancelled");
+        <div className="modal-body">
+          <div className="card metrics-grid">
+            <div className="metric-item">
+              <span className="metric-label">Current Root</span>
+              <span className="metric-value mono">{status.selected_root || "None"}</span>
+            </div>
+            <div className="metric-item">
+              <span className="metric-label">Previous Root</span>
+              <span className="metric-value mono">{status.previous_root || "None"}</span>
+            </div>
+            <div className="metric-item">
+              <span className="metric-label">Generation</span>
+              <span className="metric-value mono">
+                root={status.root_generation ?? 0} · searchable={status.searchable_generation ?? 0}
+              </span>
+            </div>
+            <div className="metric-item">
+              <span className="metric-label">Pending Cleanup</span>
+              <span className="metric-value mono">
+                {status.pending_cleanup_count ?? 0} records
+              </span>
+            </div>
+            {status.last_health_reason && (
+              <div className="metric-item span-2">
+                <span className="metric-label">Last Health Reason</span>
+                <span className="metric-value mono">{status.last_health_reason}</span>
+              </div>
+            )}
+            {(status.recovery_prompt || (status.search_message && state !== "ACTIVE")) && (
+              <div className="metric-item span-2" style={{ borderBottom: "none", paddingBottom: 0 }}>
+                <span className="metric-label">Status Detail</span>
+                <span className="muted" style={{ marginTop: 2 }}>
+                  {status.recovery_prompt || status.search_message}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="row-wrap">
+            {(state === "ACTIVE" || state === "TEMPORARILY_UNAVAILABLE") && (
+              <button
+                disabled={busy}
+                onClick={() =>
+                  runAction(async () => {
+                    const res = await checkHealth();
                     setFeedback({
                       text: res.ok
-                        ? "Recovery cancelled. Original index preserved."
-                        : res.message || "Cancel failed.",
+                        ? `Health checked — state is ${String(res.recovery_state ?? state)}.`
+                        : String(res.message || res.error || "Health check failed."),
                       isError: !res.ok,
                     });
-                  });
+                  })
                 }
-              }}
-            >
-              Cancel Recovery
-            </button>
+              >
+                Re-check Now
+              </button>
+            )}
+            {state === "CLEANING_OBSOLETE" && (
+              <button
+                disabled={busy}
+                onClick={() =>
+                  runAction(async () => {
+                    const res = await retryCleanup();
+                    setFeedback({
+                      text: res.ok
+                        ? "Cleanup completed."
+                        : res.message || "Cleanup still has pending records; retry shortly.",
+                      isError: !res.ok,
+                    });
+                  })
+                }
+              >
+                Retry Cleanup
+              </button>
+            )}
+            {(state === "RECOVERING_SAME_VOLUME" || state === "RECOVERING_CROSS_VOLUME") && (
+              <button
+                className="danger"
+                disabled={busy}
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      "Cancel recovery? Partial cross-volume rows will be removed and your original index preserved.",
+                    )
+                  ) {
+                    void runAction(async () => {
+                      const res = await cancelRecovery("user_cancelled");
+                      setFeedback({
+                        text: res.ok
+                          ? "Recovery cancelled. Original index preserved."
+                          : res.message || "Cancel failed.",
+                        isError: !res.ok,
+                      });
+                    });
+                  }
+                }}
+              >
+                Cancel Recovery
+              </button>
+            )}
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              paddingTop: 12,
+              borderTop: "1px solid var(--border)",
+            }}
+          >
+            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+              Relocate / Replace Monitored Folder
+            </div>
+            <div className="muted">
+              Moving on the same drive reuses existing vectors. Moving to a different drive builds a
+              new generation and pauses search until ready.
+            </div>
+            <div className="row">
+              <input
+                type="text"
+                className="spacer mono"
+                value={newPath}
+                onChange={(e) => setNewPath(e.target.value)}
+                placeholder="Choose replacement folder…"
+              />
+              <button onClick={handleBrowse}>Browse…</button>
+            </div>
+          </div>
+
+          {feedback && (
+            <div className={`banner ${feedback.isError ? "error" : "info"}`}>{feedback.text}</div>
           )}
         </div>
 
-        <div className="muted">
-          Moving on the same drive reuses existing vectors. Moving to a different drive builds a new
-          generation and pauses search until ready.
-        </div>
-
-        <div className="row">
-          <input
-            type="text"
-            className="spacer"
-            value={newPath}
-            onChange={(e) => setNewPath(e.target.value)}
-            placeholder="Choose replacement folder…"
-          />
-          <button onClick={handleBrowse}>Browse…</button>
-        </div>
-
-        {feedback && (
-          <div className={`banner ${feedback.isError ? "error" : "info"}`}>{feedback.text}</div>
-        )}
-
-        <div className="row">
+        <div className="modal-footer">
           <span className="spacer" />
-          <button className="primary" disabled={busy || state === "UNCONFIGURED"} onClick={handleRelocate}>
+          <button onClick={onClose}>Close</button>
+          <button
+            className="primary"
+            disabled={busy || state === "UNCONFIGURED"}
+            onClick={handleRelocate}
+          >
             Apply Folder Change
           </button>
-          <button onClick={onClose}>Close</button>
         </div>
       </div>
     </div>
   );
 }
-
